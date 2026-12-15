@@ -52,18 +52,22 @@ BEGIN_MARK="# MAGMUCOT-AGH-BEGIN"
 END_MARK="# MAGMUCOT-AGH-END"
 
 json_esc() {
-	printf '%s' "${1:-}" | awk '
-	BEGIN { first = 1 }
+	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
+	BEGIN {
+		slash = sprintf("%c", 92)
+		quote = sprintf("%c", 34)
+		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		esc[slash] = slash slash; esc[quote] = slash quote
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"
+	}
 	{
-		if (!first) printf "\\n"
-		first = 0
-		s = $0
-		gsub(/\\/, "\\\\", s)
-		gsub(/"/, "\\\"", s)
-		gsub(/\r/, "\\r", s)
-		gsub(/\t/, "\\t", s)
-		gsub(/[\001-\010\013\014\016-\037]/, "", s)
-		printf "%s", s
+		if (NR > 1) printf "%sn", slash
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			printf "%s", ((c in esc) ? esc[c] : c)
+		}
 	}'
 }
 
@@ -640,10 +644,8 @@ apply_kv() {
 		ipv6)
 			case "$_v" in 0|1) SET_IPV6=$_v ;; *) fail "ipv6 must be 0 or 1" ;; esac ;;
 		user_rules)
-			# Accept escaped \n sequences in single-line k=v.
-			printf '%s\n' "$_v" | awk '{ gsub(/\\n/, "\n"); print }' > "$USER_RULES_FILE.tmp.$$"
-			chmod 0600 "$USER_RULES_FILE.tmp.$$"
-			mv "$USER_RULES_FILE.tmp.$$" "$USER_RULES_FILE"
+			# Defer writes until the entire request has passed validation.
+			_pending_rules=$_v
 			;;
 		*)
 			fail "unknown config key: $_k"
@@ -654,15 +656,33 @@ apply_kv() {
 cmd_set_config() {
 	ensure_dirs
 	load_settings
+	unset _pending_rules
 	if [ "$#" -gt 0 ]; then
 		for _arg in "$@"; do
 			apply_kv "$_arg"
 		done
 	else
-		while IFS= read -r _line; do
+		while IFS= read -r _line || [ -n "$_line" ]; do
 			[ -n "$_line" ] || continue
 			apply_kv "$_line"
 		done
+	fi
+	if [ "${_pending_rules+x}" = x ]; then
+		# The form encodes line breaks as \n and literal backslashes as \\.
+		printf '%s\n' "$_pending_rules" | awk '{
+			for (i = 1; i <= length($0); i++) {
+				c = substr($0, i, 1)
+				if (c == "\\") {
+					t = substr($0, i+1, 1)
+					if (t == "n") { printf "\n"; i++; continue }
+					if (t == "\\") i++
+				}
+				printf "%s", c
+			}
+			printf "\n"
+		}' > "$USER_RULES_FILE.tmp.$$"
+		chmod 0600 "$USER_RULES_FILE.tmp.$$"
+		mv "$USER_RULES_FILE.tmp.$$" "$USER_RULES_FILE"
 	fi
 	save_settings
 	write_yaml

@@ -67,18 +67,22 @@ SET_D4="magmucot_deny4"
 SET_D6="magmucot_deny6"
 
 json_esc() {
-	printf '%s' "${1:-}" | awk '
-	BEGIN { first = 1 }
+	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
+	BEGIN {
+		slash = sprintf("%c", 92)
+		quote = sprintf("%c", 34)
+		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		esc[slash] = slash slash; esc[quote] = slash quote
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"
+	}
 	{
-		if (!first) printf "\\n"
-		first = 0
-		s = $0
-		gsub(/\\/, "\\\\", s)
-		gsub(/"/, "\\\"", s)
-		gsub(/\r/, "\\r", s)
-		gsub(/\t/, "\\t", s)
-		gsub(/[\001-\010\013\014\016-\037]/, "", s)
-		printf "%s", s
+		if (NR > 1) printf "%sn", slash
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			printf "%s", ((c in esc) ? esc[c] : c)
+		}
 	}'
 }
 
@@ -660,7 +664,7 @@ cmd_update() {
 				_any_fail=1
 			fi
 		else
-			_note="abusech_urlhaus requires Auth-Key in threat/urlhaus.key"
+			_note="URLhaus requires both a configured IP feed and an Auth-Key"
 			append_log "INFO: $_note"
 		fi
 	fi
@@ -716,6 +720,7 @@ cmd_update() {
 		fi
 	fi
 
+	if [ "$_any_fail" = 1 ]; then _note="Partial feed update. $_note"; fi
 	_now=$(date +%s)
 	write_status "$_now" "$_note"
 	rm -f "$ERR_FILE" 2>/dev/null || true
@@ -784,14 +789,39 @@ cmd_status_json() {
 		"${_last:-0}" "$(json_esc "$_note")" "$(json_esc "$_err")"
 }
 
+read_list_pair() {
+	for _file in "$@"; do
+		[ ! -f "$_file" ] || cat "$_file" || return 1
+	done
+}
+
 cmd_get_config() {
 	ensure_dirs
 	load_config
 	if [ -s "$URLHAUS_KEY_FILE" ]; then _uh_key=true; else _uh_key=false; fi
-	printf '{"ok":true,"enabled":%s,"spamhaus_drop":%s,"firehol_l1":%s,"abusech_feodo":%s,"abusech_urlhaus":%s,"urlhaus_key_set":%s,"ipv6":%s,"log_drops":%s,"maxelem4":%s,"maxelem6":%s}\n' \
+	_uh_available=false
+	if [ -n "$URL_URLHAUS" ] && check_url_allowed "$URL_URLHAUS"; then _uh_available=true; fi
+	# CLI-managed lists can exceed both the HTTP reply and form limits.
+	# In that case do not present partial lists as editable content.
+	_omitted=false
+	_allows=
+	_denies=
+	_size=0
+	for _file in "$ALLOW4_FILE" "$ALLOW6_FILE" "$DENY4_FILE" "$DENY6_FILE"; do
+		[ -f "$_file" ] || continue
+		_bytes=$(wc -c < "$_file") || { _omitted=true; break; }
+		_size=$((_size + _bytes))
+	done
+	if [ "$_size" -gt 32768 ]; then _omitted=true; fi
+	if [ "$_omitted" = false ]; then
+		_allows=$(read_list_pair "$ALLOW4_FILE" "$ALLOW6_FILE") || _omitted=true
+		_denies=$(read_list_pair "$DENY4_FILE" "$DENY6_FILE") || _omitted=true
+	fi
+	printf '{"ok":true,"enabled":%s,"spamhaus_drop":%s,"firehol_l1":%s,"abusech_feodo":%s,"abusech_urlhaus":%s,"urlhaus_key_set":%s,"ipv6":%s,"log_drops":%s,"maxelem4":%s,"maxelem6":%s,"urlhaus_available":%s,"lists_omitted":%s,"allowlist":"%s","denylist":"%s"}\n' \
 		"$(bool_json "$CFG_ENABLED")" "$(bool_json "$CFG_SPAMHAUS")" "$(bool_json "$CFG_FIREHOL")" \
 		"$(bool_json "$CFG_FEODO")" "$(bool_json "$CFG_URLHAUS")" "$_uh_key" \
-		"$(bool_json "$CFG_IPV6")" "$(bool_json "$CFG_LOG_DROPS")" "$CFG_MAXELEM4" "$CFG_MAXELEM6"
+		"$(bool_json "$CFG_IPV6")" "$(bool_json "$CFG_LOG_DROPS")" "$CFG_MAXELEM4" "$CFG_MAXELEM6" \
+		"$_uh_available" "$_omitted" "$(json_esc "$_allows")" "$(json_esc "$_denies")"
 }
 
 apply_kv() {
@@ -826,13 +856,32 @@ apply_kv() {
 cmd_set_config() {
 	ensure_dirs
 	load_config
+	unset _new_key
 	if [ "$#" -gt 0 ]; then
 		for _arg in "$@"; do apply_kv "$_arg"; done
 	else
-		while IFS= read -r _line; do
-			[ -n "$_line" ] || continue
-			apply_kv "$_line"
+		# Secrets are accepted only from stdin. Omitted = keep; empty = clear.
+		while IFS= read -r _line || [ -n "$_line" ]; do
+			case "$_line" in
+				'') continue ;;
+				urlhaus_key=*)
+					_new_key=${_line#urlhaus_key=}
+					case "$_new_key" in *[!A-Za-z0-9_-]*) fail "invalid URLhaus key" ;; esac
+					[ "${#_new_key}" -le 128 ] || fail "invalid URLhaus key"
+					;;
+				*) apply_kv "$_line" ;;
+			esac
 		done
+	fi
+	if [ "${_new_key+x}" = x ]; then
+		if [ -n "$_new_key" ]; then
+			printf '%s\n' "$_new_key" > "$URLHAUS_KEY_FILE.tmp.$$"
+			chmod 0600 "$URLHAUS_KEY_FILE.tmp.$$"
+			mv "$URLHAUS_KEY_FILE.tmp.$$" "$URLHAUS_KEY_FILE"
+		else
+			rm -f "$URLHAUS_KEY_FILE"
+		fi
+		unset _new_key
 	fi
 	save_config
 	write_attribution
@@ -865,22 +914,27 @@ cmd_set_lists() {
 			deny6) _dst="$_tdir/in_d6"; _has_d6=1 ;;
 			*) fail "invalid list name: $_mode (allow4|allow6|deny4|deny6)" ;;
 		esac
-		while IFS= read -r _line; do
+		while IFS= read -r _line || [ -n "$_line" ]; do
 			_clean=$(printf '%s' "$_line" | sed 's/[;#].*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')
 			[ -n "$_clean" ] || continue
 			printf '%s\n' "$_clean" >> "$_dst"
 			_raw_cnt=$((_raw_cnt + 1))
 		done
 	else
-		while IFS= read -r _line; do
+		while IFS= read -r _line || [ -n "$_line" ]; do
 			case "$_line" in
-				allow4:*) printf '%s\n' "${_line#allow4:}" >> "$_tdir/in_a4"; _has_a4=1; _raw_cnt=$((_raw_cnt + 1)) ;;
-				allow6:*) printf '%s\n' "${_line#allow6:}" >> "$_tdir/in_a6"; _has_a6=1; _raw_cnt=$((_raw_cnt + 1)) ;;
-				deny4:*) printf '%s\n' "${_line#deny4:}" >> "$_tdir/in_d4"; _has_d4=1; _raw_cnt=$((_raw_cnt + 1)) ;;
-				deny6:*) printf '%s\n' "${_line#deny6:}" >> "$_tdir/in_d6"; _has_d6=1; _raw_cnt=$((_raw_cnt + 1)) ;;
-				''|\#*) ;;
+				allow4:*) _dst="$_tdir/in_a4"; _has_a4=1 ;;
+				allow6:*) _dst="$_tdir/in_a6"; _has_a6=1 ;;
+				deny4:*) _dst="$_tdir/in_d4"; _has_d4=1 ;;
+				deny6:*) _dst="$_tdir/in_d6"; _has_d6=1 ;;
+				''|\#*) continue ;;
 				*) fail "invalid list line prefix (expected allow4:|allow6:|deny4:|deny6:)" ;;
 			esac
+			# A bare prefix explicitly clears that address family.
+			_entry=${_line#*:}
+			[ -n "$_entry" ] || continue
+			printf '%s\n' "$_entry" >> "$_dst"
+			_raw_cnt=$((_raw_cnt + 1))
 		done
 	fi
 
@@ -910,7 +964,8 @@ cmd_set_lists() {
 		_acc=$((_acc + $(count_lines "$DENY6_FILE")))
 	fi
 	if [ -f "$ACTIVE_FLAG" ]; then
-		apply_custom_sets
+		# Preserve our own _tdir for the EXIT handler.
+		( apply_custom_sets )
 	fi
 	append_log "INFO: updated custom lists (accepted=$_acc, submitted=$_raw_cnt)"
 	printf '{"ok":true,"accepted":%s,"submitted":%s}\n' "$_acc" "$_raw_cnt"

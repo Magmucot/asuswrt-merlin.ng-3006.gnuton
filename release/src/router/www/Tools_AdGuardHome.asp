@@ -286,18 +286,22 @@ function fmtNum(n) {
 }
 
 var FILTER_PRESETS = [
-	{ id: 'adguard', url: 'https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt', en: 'AdGuard DNS Filter', ru: 'AdGuard DNS Filter' },
-	{ id: 'oisd', url: 'https://big.oisd.nl/', en: 'OISD Big', ru: 'OISD Big' },
+	{ id: 'adguard', url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt', en: 'AdGuard DNS Filter', ru: 'AdGuard DNS Filter' },
+	{ id: 'oisd', url: 'https://small.oisd.nl/domainswild', en: 'OISD Blocklist Small', ru: 'OISD Blocklist Small' },
 	{ id: 'stevenblack', url: 'https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts', en: 'StevenBlack Hosts', ru: 'StevenBlack Hosts' },
 	{ id: 'urlhaus', url: 'https://urlhaus.abuse.ch/downloads/hostfile/', en: 'Abuse.ch URLhaus domain list', ru: 'Abuse.ch URLhaus (список доменов)' }
 ];
 
 var agState = {
 	pollTimer: null,
-	inFlight: false,
+	statusRequest: null,
+	statsRequest: null,
+	configRequest: null,
 	configLoaded: false,
-	rawConfigMap: {},
-	useUpperKeys: false,
+	busy: false,
+	installed: false,
+	running: false,
+	backoffMs: 0,
 	destroyed: false
 };
 
@@ -310,12 +314,6 @@ function applyStaticI18n() {
 	));
 	$('#ag_link_sc').text(tr('Service Center (Install / Update / Backup / Rollback)', 'Центр сервисов (установка / обновление / бэкап / откат)'));
 	$('#ag_link_dd').text(tr('DNS Director (port-53 enforcement & DoT block)', 'DNS Director (принудительный порт 53 и блокировка DoT)'));
-	if (isValidIpv4(LAN_IP)) {
-		var webUrl = 'http://' + LAN_IP + ':3000';
-		$('#ag_link_webui').attr('href', webUrl).text(tr('LAN-only AdGuard WebUI', 'Локальный WebUI AdGuard') + ' (' + webUrl + ')').show();
-	} else {
-		$('#ag_link_webui').hide();
-	}
 	$('#ag_svc_title').text(tr('Service Status', 'Статус сервиса'));
 	$('#ag_btn_start').text(tr('Start', 'Запустить'));
 	$('#ag_btn_stop').text(tr('Stop', 'Остановить'));
@@ -332,6 +330,10 @@ function applyStaticI18n() {
 	$('#ag_opt_direct').text(tr('direct (AGH:53 / dnsmasq:5354)', 'direct (AGH:53 / dnsmasq:5354)'));
 	$('#ag_lbl_upstream').text(tr('Upstream DNS (DoH / DoT / plain)', 'Upstream DNS (DoH / DoT / обычный)'));
 	$('#ag_hint_upstream').text(tr('One server per line, e.g. https://dns.quad9.net/dns-query or tls://dns.quad9.net', 'По одному серверу в строке, например https://dns.quad9.net/dns-query или tls://dns.quad9.net'));
+	$('#ag_lbl_port').text(tr('WebUI port', 'Порт веб-интерфейса'));
+	$('#ag_lbl_protection').text(tr('Protection', 'Защита'));
+	$('#ag_protection_text').text(tr('Enable filtering', 'Включить фильтрацию'));
+	$('#ag_ipv6_text').text(tr('Use the IPv6 loopback in upstream mode', 'Использовать ::1 в режиме upstream'));
 	$('#ag_lbl_dnssec').text('DNSSEC');
 	$('#ag_dnssec_text').text(tr('Enable DNSSEC validation', 'Включить проверку DNSSEC'));
 	$('#ag_lbl_filters').text(tr('Filter Lists', 'Списки фильтров'));
@@ -341,7 +343,12 @@ function applyStaticI18n() {
 	$('#ag_ret_24h').text(tr('24 hours', '24 часа'));
 	$('#ag_ret_168h').text(tr('7 days (168h)', '7 дней (168ч)'));
 	$('#ag_ret_720h').text(tr('30 days (720h)', '30 дней (720ч)'));
-	$('#ag_ret_0').text(tr('Disabled (0)', 'Отключено (0)'));
+	$('#ag_ret_1h').text(tr('1 hour', '1 час'));
+	$('#ag_ret_6h').text(tr('6 hours', '6 часов'));
+	$('#ag_lbl_stats').text(tr('Statistics retention', 'Хранение статистики'));
+	$('#ag_stats_retention option').each(function () {
+		$(this).text($('#ag_ret_' + this.value).text());
+	});
 	$('#ag_btn_save').text(tr('Save Configuration', 'Сохранить настройки'));
 	$('#ag_top_title').text(tr('Top Blocked Domains', 'Чаще всего блокируемые домены'));
 	$('#ag_th_domain').text(tr('Domain', 'Домен'));
@@ -351,8 +358,8 @@ function applyStaticI18n() {
 		'Экономия флеш-памяти и ОЗУ: журнал запросов и статистика AdGuard Home хранятся на USB-накопителе (не в JFFS), размер DNS-кэша по умолчанию — 4 МиБ.'
 	));
 	$('#ag_webui_note').text(tr(
-		'The AdGuard Home native dashboard listens on LAN only (port 3000) and should never be exposed to WAN.',
-		'Встроенная панель AdGuard Home доступна только в LAN (порт 3000) и не должна открываться из WAN.'
+		'The AdGuard Home native dashboard listens on LAN only and should never be exposed to WAN.',
+		'Встроенная панель AdGuard Home доступна только в LAN и не должна открываться из WAN.'
 	));
 	var fhtml = '';
 	for (var i = 0; i < FILTER_PRESETS.length; i++) {
@@ -367,11 +374,27 @@ function showBanner(type, text) {
 	$('#ag_notice').removeClass('is-ok is-warn is-danger').addClass('is-visible is-' + type).text(text);
 }
 
+function updateButtons() {
+	var unavailable = !agState.installed || agState.busy;
+	$('#ag_btn_start').prop('disabled', unavailable || agState.running);
+	$('#ag_btn_stop').prop('disabled', unavailable || !agState.running);
+	$('#ag_btn_restart, #ag_btn_cleanup').prop('disabled', unavailable);
+	$('#ag_btn_refresh').prop('disabled', agState.busy);
+	$('#ag_btn_save').prop('disabled', unavailable || !agState.configLoaded);
+}
+
 function renderStatus(d) {
-	if (!d) return;
-	var installed = (d.installed !== false) && (d.state !== 'not_installed');
-	var running = Boolean(d.running || d.state === 'running');
-	var failover = Boolean(d.failover || d.failover_active);
+	var installed = agState.installed = d.installed === true;
+	var running = agState.running = d.running === true;
+	var failover = d.failover_active === true;
+	var port = Number(d.ui_port);
+	var link = $('#ag_link_webui').hide();
+	if (installed && running && isValidIpv4(LAN_IP) && port >= 1024 && port <= 65535 && port % 1 === 0) {
+		// Never point the management link outside the router's LAN address.
+		var local = 'http://' + LAN_IP + ':' + port;
+		var webUrl = d.ui_url === local ? d.ui_url : local;
+		link.attr('href', webUrl).text(tr('LAN-only AdGuard WebUI', 'Локальная панель AdGuard') + ' (' + webUrl + ')').show();
+	}
 	var badge = $('#ag_badge');
 	badge.removeClass('mag-b-ok mag-b-warn mag-b-danger mag-b-muted');
 	if (!installed) {
@@ -384,16 +407,14 @@ function renderStatus(d) {
 		badge.addClass('mag-b-muted').text(tr('Stopped', 'Остановлен'));
 	}
 
-	var mode = String(d.mode || 'upstream');
+	var mode = String(d.dns_mode || 'upstream');
 	var modeText = (mode === 'direct')
 		? tr('direct (AGH:53 / dnsmasq:5354)', 'direct (AGH:53 / dnsmasq:5354)')
 		: tr('upstream (dnsmasq:53 → AGH:127.0.0.1:5353)', 'upstream (dnsmasq:53 → AGH:127.0.0.1:5353)');
 	var meta = '';
-	if (d.version || d.installed_version) meta += '<span>' + escHtml(tr('Version:', 'Версия:')) + ' <strong>' + escHtml(d.version || d.installed_version) + '</strong></span>';
 	meta += '<span>' + escHtml(tr('Mode:', 'Режим:')) + ' <strong>' + escHtml(modeText) + '</strong></span>';
 	if (d.pid !== undefined && Number(d.pid) > 0) meta += '<span>PID: ' + escHtml(d.pid) + '</span>';
 	if (d.ram_kb !== undefined && Number(d.ram_kb) > 0) meta += '<span>RAM: ' + escHtml(fmtKb(d.ram_kb)) + '</span>';
-	if (d.dns_port) meta += '<span>DNS: ' + escHtml(d.dns_port) + '</span>';
 	$('#ag_meta').html(meta);
 
 	var fo = $('#ag_failover');
@@ -402,17 +423,14 @@ function renderStatus(d) {
 			tr(
 				'Failover active: AdGuard Home failed to respond and the router safely reverted to your configured DNS/DoT policy without bypassing DNS filtering rules.',
 				'Активирован аварийный режим: AdGuard Home не ответил, и роутер безопасно вернулся к настроенной политике DNS/DoT без обхода правил DNS.'
-			) + (d.failover_reason ? ' (' + String(d.failover_reason) + ')' : '')
+			) + (d.error ? ' (' + String(d.error) + ')' : '')
 		);
+	} else if (d.error) {
+		fo.addClass('is-visible is-danger').text(String(d.error));
 	} else {
 		fo.removeClass('is-visible');
 	}
-
-	$('#ag_btn_start').prop('disabled', !installed || running);
-	$('#ag_btn_stop').prop('disabled', !installed || !running);
-	$('#ag_btn_restart').prop('disabled', !installed);
-	$('#ag_btn_save').prop('disabled', !installed);
-	$('#ag_btn_cleanup').prop('disabled', !installed);
+	updateButtons();
 	if (!installed) {
 		$('#ag_not_installed').addClass('is-visible is-warn').html(
 			escHtml(tr('AdGuard Home is not installed yet. Install it from ', 'AdGuard Home ещё не установлен. Установите его в ')) +
@@ -424,7 +442,11 @@ function renderStatus(d) {
 }
 
 function renderStats(d) {
-	if (!d) return;
+	if (!d || d.ok === false) {
+		$('#ag_kpi_total, #ag_kpi_blocked, #ag_kpi_pct, #ag_kpi_ms').text('—');
+		$('#ag_top_tbody').empty();
+		return;
+	}
 	var total = Number(d.total_queries !== undefined ? d.total_queries : (d.num_dns_queries || 0));
 	var blocked = Number(d.blocked_queries !== undefined ? d.blocked_queries : (d.num_blocked_filtering || 0));
 	var pct = (d.blocked_pct !== undefined)
@@ -462,79 +484,70 @@ function renderStats(d) {
 }
 
 function parseConfigResponse(d) {
-	var map = {};
-	var hasUpper = false;
-	if (d && typeof d.config === 'string') {
-		var lines = d.config.split(/\r?\n/);
-		for (var i = 0; i < lines.length; i++) {
-			var line = lines[i];
-			if (!line || /^\s*#/.test(line)) continue;
-			var eq = line.indexOf('=');
-			if (eq <= 0) continue;
-			var k = line.slice(0, eq).trim();
-			var v = line.slice(eq + 1).trim();
-			if (/^[A-Z0-9_]+$/.test(k)) hasUpper = true;
-			map[k.toLowerCase()] = v;
-			agState.rawConfigMap[k] = v;
-		}
-	}
-	agState.useUpperKeys = hasUpper;
-	var mode = (d && d.mode) || map.mode || 'upstream';
-	var upstream = (d && d.upstream) || (d && d.upstream_dns) || map.upstream || map.upstream_dns || '';
-	var dnssecVal = (d && d.dnssec !== undefined) ? d.dnssec : map.dnssec;
-	var filtersVal = (d && d.filters !== undefined) ? d.filters : (map.filters || map.filter_lists || '');
-	var rulesVal = (d && d.custom_rules !== undefined) ? d.custom_rules : (map.custom_rules || map.rules || '');
-	var retention = (d && d.log_retention !== undefined) ? String(d.log_retention) : (map.log_retention || map.querylog_interval || '24h');
-
-	$('#ag_mode').val(mode === 'direct' ? 'direct' : 'upstream');
-	$('#ag_upstream').val(Array.isArray(upstream) ? upstream.join('\n') : String(upstream).replace(/[;,]\s*/g, '\n'));
-	$('#ag_dnssec').prop('checked', dnssecVal === true || String(dnssecVal) === '1' || String(dnssecVal).toLowerCase() === 'true');
-	$('#ag_rules').val(Array.isArray(rulesVal) ? rulesVal.join('\n') : String(rulesVal).replace(/\\n/g, '\n'));
-	if (['24h', '168h', '720h', '0'].indexOf(retention) === -1) retention = '24h';
-	$('#ag_retention').val(retention);
-
-	var fStr = Array.isArray(filtersVal) ? filtersVal.join(',') : String(filtersVal || '');
+	if (!d || d.ok !== true || (d.dns_mode !== 'direct' && d.dns_mode !== 'upstream') ||
+		!d.upstream_dns || !d.ui_port || typeof d.user_rules !== 'string' ||
+		['1h', '6h', '24h', '168h', '720h'].indexOf(d.querylog_interval) < 0 ||
+		['24h', '168h', '720h'].indexOf(d.stats_interval) < 0) return false;
+	$('#ag_mode').val(d.dns_mode);
+	$('#ag_port').val(d.ui_port);
+	$('#ag_upstream').val(d.upstream_dns.split(',').join('\n'));
+	$('#ag_dnssec').prop('checked', d.enable_dnssec);
+	$('#ag_protection').prop('checked', d.protection_enabled);
+	$('#ag_ipv6').prop('checked', d.ipv6);
+	$('#ag_rules').val(d.user_rules);
+	$('#ag_retention').val(d.querylog_interval);
+	$('#ag_stats_retention').val(d.stats_interval);
 	$('.ag-filter-cb').each(function () {
-		var id = this.value;
-		var url = this.getAttribute('data-url');
-		this.checked = (fStr.indexOf(id) !== -1) || (url && fStr.indexOf(url) !== -1);
+		this.checked = d['filter_' + this.value] === true;
 	});
 	agState.configLoaded = true;
+	return true;
 }
 
 function buildConfigText() {
-	var keyFmt = function (k) { return agState.useUpperKeys ? k.toUpperCase() : k; };
-	var filters = [];
-	$('.ag-filter-cb:checked').each(function () { filters.push(this.value); });
-	var upLines = String($('#ag_upstream').val() || '').split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
-	var ruleLines = String($('#ag_rules').val() || '').split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
-
-	var out = {};
-	Object.keys(agState.rawConfigMap).forEach(function (k) { out[k] = agState.rawConfigMap[k]; });
-	out[keyFmt('mode')] = $('#ag_mode').val() === 'direct' ? 'direct' : 'upstream';
-	out[keyFmt('upstream')] = upLines.join(',');
-	out[keyFmt('dnssec')] = $('#ag_dnssec').prop('checked') ? '1' : '0';
-	out[keyFmt('filters')] = filters.join(',');
-	out[keyFmt('custom_rules')] = ruleLines.join('\\n');
-	out[keyFmt('log_retention')] = String($('#ag_retention').val() || '24h');
-
-	var lines = [];
-	Object.keys(out).forEach(function (k) {
-		lines.push(k + '=' + String(out[k]).replace(/[\r\n]+/g, ' '));
+	var port = String($('#ag_port').val() || '');
+	var upstreams = String($('#ag_upstream').val() || '').split(/[\r\n,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+	if (!/^\d{4,5}$/.test(port) || Number(port) < 1024 || Number(port) > 65535) {
+		showBanner('danger', tr('Choose a WebUI port from 1024 to 65535.', 'Укажите порт интерфейса от 1024 до 65535.'));
+		return null;
+	}
+	if (!upstreams.length || upstreams.some(function (s) { return /\s/.test(s); })) {
+		showBanner('danger', tr('Enter at least one DNS server, with no spaces.', 'Укажите хотя бы один DNS-сервер без пробелов.'));
+		return null;
+	}
+	var lines = [
+		'dns_mode=' + $('#ag_mode').val(),
+		'ui_port=' + Number(port),
+		'upstream_dns=' + upstreams.join(','),
+		'enable_dnssec=' + Number($('#ag_dnssec').prop('checked')),
+		'protection_enabled=' + Number($('#ag_protection').prop('checked')),
+		'ipv6=' + Number($('#ag_ipv6').prop('checked')),
+		'querylog_interval=' + $('#ag_retention').val(),
+		'stats_interval=' + $('#ag_stats_retention').val()
+	];
+	$('.ag-filter-cb').each(function () {
+		lines.push('filter_' + this.value + '=' + Number(this.checked));
 	});
-	return lines.join('\n');
+	lines.push('user_rules=' + String($('#ag_rules').val() || '').replace(/\\/g, '\\\\').replace(/\r\n?|\n/g, '\\n'));
+	return lines.join('\n') + '\n';
 }
 
 function fetchConfig() {
-	$.ajax({
-		url: '/magmucot_api.cgi',
-		method: 'GET',
-		data: { action: 'adguard_config' },
-		dataType: 'json',
-		cache: false,
-		timeout: 15000
+	if (agState.destroyed || agState.configRequest) return;
+	agState.configLoaded = false;
+	updateButtons();
+	agState.configRequest = $.ajax({
+		url: '/magmucot_api.cgi', type: 'GET', data: { action: 'adguard_config' },
+		dataType: 'json', cache: false, timeout: 15000
 	}).done(function (d) {
-		if (!agState.destroyed && d && d.ok !== false) parseConfigResponse(d);
+		if (!agState.destroyed && !parseConfigResponse(d)) {
+			showBanner('danger', (d && d.error) || tr('Invalid configuration. Refresh to retry.', 'Ошибка настроек. Нажмите «Обновить».'));
+		}
+	}).fail(function () {
+		if (!agState.destroyed) showBanner('danger', tr('Could not load settings. Refresh to retry.', 'Настройки не получены. Нажмите «Обновить».'));
+	}).always(function () {
+		agState.configRequest = null;
+		updateButtons();
 	});
 }
 
@@ -549,51 +562,73 @@ function schedulePoll(delayMs) {
 }
 
 function pollStatusAndStats() {
-	if (agState.destroyed || agState.inFlight || document.hidden) return;
-	agState.inFlight = true;
-	var p1 = $.ajax({ url: '/magmucot_api.cgi', method: 'GET', data: { action: 'adguard_status' }, dataType: 'json', cache: false, timeout: 15000 });
-	var p2 = $.ajax({ url: '/magmucot_api.cgi', method: 'GET', data: { action: 'adguard_stats' }, dataType: 'json', cache: false, timeout: 15000 });
-	$.when(p1, p2).done(function (r1, r2) {
-		if (agState.destroyed) return;
-		var sData = r1 && r1[0];
-		var stData = r2 && r2[0];
-		if (sData && sData.ok !== false) renderStatus(sData);
-		if (stData && stData.ok !== false) renderStats(stData);
-		schedulePoll(10000);
-	}).fail(function () {
-		if (agState.destroyed) return;
-		showBanner('danger', tr('Error fetching AdGuard Home status. Retrying...', 'Ошибка получения статуса AdGuard Home. Повтор...'));
-		schedulePoll(6000);
-	}).always(function () {
-		agState.inFlight = false;
-	});
+	if (agState.destroyed || agState.statusRequest || document.hidden) return;
+	agState.statusRequest = $.ajax({ url: '/magmucot_api.cgi', type: 'GET', data: { action: 'adguard_status' }, dataType: 'json', cache: false, timeout: 15000 })
+		.done(function (d) {
+			if (agState.destroyed) return;
+			if (!d || d.ok !== true) { statusFailed(d && d.error); return; }
+			agState.backoffMs = 0;
+			renderStatus(d);
+			if (!agState.running) {
+				if (agState.statsRequest) agState.statsRequest.abort();
+				renderStats(null);
+			} else if (!document.hidden && !agState.statsRequest) {
+				agState.statsRequest = $.ajax({ url: '/magmucot_api.cgi', type: 'GET', data: { action: 'adguard_stats' }, dataType: 'json', cache: false, timeout: 15000 })
+					.done(function (data) { if (!agState.destroyed) renderStats(data); })
+					.fail(function () { if (!agState.destroyed) renderStats(null); })
+					.always(function () { agState.statsRequest = null; });
+			}
+		}).fail(function () {
+			if (!agState.destroyed) statusFailed();
+		}).always(function () {
+			agState.statusRequest = null;
+			schedulePoll(agState.backoffMs || 10000);
+		});
+}
+
+function statusFailed(error) {
+	agState.backoffMs = Math.min(60000, (agState.backoffMs || 10000) * 2);
+	showBanner('danger', error || tr('Status unavailable. Retrying…', 'Не удалось получить статус. Повтор…'));
 }
 
 function postAction(action, extraData, okMsg) {
+	if (agState.busy) return;
 	var data = { action: action };
 	if (extraData) {
 		Object.keys(extraData).forEach(function (k) { data[k] = extraData[k]; });
 	}
+	if ($.param(data).length > 32768) {
+		showBanner('danger', tr('Settings exceed the 32 KiB request limit.', 'Размер запроса с настройками превышает 32 КиБ.'));
+		return;
+	}
+	agState.busy = true;
+	updateButtons();
 	$.ajax({
 		url: '/magmucot_api.cgi',
-		method: 'POST',
+		type: 'POST',
 		dataType: 'json',
 		data: data,
 		timeout: 20000
 	}).done(function (d) {
-		if (!d || d.ok === false) {
+		if (!d || d.ok !== true) {
 			showBanner('danger', (d && d.error) ? String(d.error) : tr('Operation failed.', 'Операция не выполнена.'));
 			return;
 		}
 		showBanner('ok', okMsg);
-		pollStatusAndStats();
 	}).fail(function () {
 		showBanner('danger', tr('Request failed. Check router connectivity.', 'Ошибка запроса. Проверьте связь с роутером.'));
+	}).always(function () {
+		agState.busy = false;
+		updateButtons();
+		pollStatusAndStats();
 	});
 }
 
 function cleanupTimers() {
 	agState.destroyed = true;
+	if (agState.statusRequest) agState.statusRequest.abort();
+	if (agState.statsRequest) agState.statsRequest.abort();
+	if (agState.configRequest) agState.configRequest.abort();
 	if (agState.pollTimer) { clearTimeout(agState.pollTimer); agState.pollTimer = null; }
 }
 
@@ -608,6 +643,7 @@ function onVisibilityChange() {
 function initial() {
 	show_menu();
 	applyStaticI18n();
+	updateButtons();
 	$('#ag_btn_start').on('click', function () { postAction('adguard_start', null, tr('AdGuard Home started.', 'AdGuard Home запущен.')); });
 	$('#ag_btn_stop').on('click', function () { postAction('adguard_stop', null, tr('AdGuard Home stopped.', 'AdGuard Home остановлен.')); });
 	$('#ag_btn_restart').on('click', function () { postAction('adguard_restart', null, tr('AdGuard Home restarted.', 'AdGuard Home перезапущен.')); });
@@ -621,12 +657,19 @@ function initial() {
 		fetchConfig();
 	});
 	$('#ag_btn_save').on('click', function () {
+		if (!agState.configLoaded || !agState.installed) return;
 		var cfgText = buildConfigText();
+		if (cfgText === null) return;
 		postAction('adguard_set_config', { config: cfgText }, tr('Configuration saved.', 'Настройки сохранены.'));
 	});
 	document.addEventListener('visibilitychange', onVisibilityChange);
 	window.addEventListener('pagehide', cleanupTimers);
-	window.addEventListener('unload', cleanupTimers);
+	window.addEventListener('pageshow', function (event) {
+		if (!event.persisted) return;
+		agState.destroyed = false;
+		if (!agState.configLoaded) fetchConfig();
+		onVisibilityChange();
+	});
 	fetchConfig();
 	pollStatusAndStats();
 }
@@ -706,6 +749,18 @@ function initial() {
                             </select>
                           </div>
                           <div class="mag-field">
+                            <label for="ag_port" id="ag_lbl_port">WebUI port</label>
+                            <input id="ag_port" type="text" inputmode="numeric" maxlength="5" />
+                          </div>
+                          <div class="mag-field">
+                            <label for="ag_protection" id="ag_lbl_protection">Protection</label>
+                            <label class="mag-check-item"><input type="checkbox" id="ag_protection" /><span id="ag_protection_text"></span></label>
+                          </div>
+                          <div class="mag-field">
+                            <label for="ag_ipv6">IPv6</label>
+                            <label class="mag-check-item"><input type="checkbox" id="ag_ipv6" /><span id="ag_ipv6_text"></span></label>
+                          </div>
+                          <div class="mag-field">
                             <label for="ag_upstream" id="ag_lbl_upstream">Upstream DNS</label>
                             <div>
                               <textarea id="ag_upstream" placeholder="https://dns.quad9.net/dns-query"></textarea>
@@ -730,10 +785,19 @@ function initial() {
                           <div class="mag-field">
                             <label for="ag_retention" id="ag_lbl_retention">Query Log Retention</label>
                             <select id="ag_retention">
+                              <option value="1h" id="ag_ret_1h">1h</option>
+                              <option value="6h" id="ag_ret_6h">6h</option>
                               <option value="24h" id="ag_ret_24h">24h</option>
                               <option value="168h" id="ag_ret_168h">168h</option>
                               <option value="720h" id="ag_ret_720h">720h</option>
-                              <option value="0" id="ag_ret_0">0</option>
+                            </select>
+                          </div>
+                          <div class="mag-field">
+                            <label for="ag_stats_retention" id="ag_lbl_stats">Statistics retention</label>
+                            <select id="ag_stats_retention">
+                              <option value="24h">24h</option>
+                              <option value="168h">168h</option>
+                              <option value="720h">720h</option>
                             </select>
                           </div>
                           <div class="mag-actions">

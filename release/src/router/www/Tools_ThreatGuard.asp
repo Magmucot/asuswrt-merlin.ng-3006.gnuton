@@ -232,8 +232,13 @@ function escHtml(s) {
 }
 
 var tgState = {
-	urlhausKeySaved: false,
+	configLoaded: false,
+	listsLoaded: false,
 	urlhausClear: false,
+	busy: false,
+	jobId: '',
+	jobTimer: null,
+	jobDelay: 3000,
 	inFlight: {},
 	xhrs: {},
 	pollTimer: null,
@@ -274,18 +279,12 @@ function parseJsonSafe(raw) {
 	try { return JSON.parse(t); } catch (e) { return null; }
 }
 
-function parseKvLines(raw) {
-	var out = {};
-	var lines = String(raw || '').split(/\r?\n/);
-	for (var i = 0; i < lines.length; i++) {
-		var ln = $.trim(lines[i]);
-		if (!ln || ln.charAt(0) === '#') continue;
-		var eq = ln.indexOf('=');
-		if (eq > 0) {
-			out[$.trim(ln.slice(0, eq))] = $.trim(ln.slice(eq + 1));
-		}
-	}
-	return out;
+function updateButtons() {
+	var locked = tgState.busy || Boolean(tgState.jobId);
+	$('#tg_enable_btn, #tg_disable_btn, #tg_update_btn').prop('disabled', locked);
+	$('#tg_refresh_btn').prop('disabled', tgState.busy);
+	$('#tg_save_cfg_btn').prop('disabled', locked || !tgState.configLoaded);
+	$('#tg_save_lists_btn').prop('disabled', locked || !tgState.listsLoaded);
 }
 
 function apiGet(key, params, cb) {
@@ -311,37 +310,30 @@ function apiGet(key, params, cb) {
 	});
 }
 
-function apiPost(key, params, cb) {
-	if (tgState.destroyed || tgState.inFlight[key]) return;
-	tgState.inFlight[key] = true;
-	var xhr = $.ajax({
-		url: '/magmucot_api.cgi',
-		type: 'POST',
-		data: params,
-		contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
-		cache: false,
-		timeout: 25000,
-		dataType: 'text'
-	});
-	tgState.xhrs[key] = xhr;
-	xhr.done(function(raw) {
-		cb(null, parseJsonSafe(raw), raw);
-	}).fail(function(jqXHR, textStatus) {
-		if (textStatus === 'abort' || tgState.destroyed) return;
-		cb(textStatus || 'request failed', null, jqXHR ? jqXHR.responseText : '');
+function apiPost(params, cb) {
+	if (tgState.destroyed || tgState.busy || tgState.jobId) return;
+	if ($.param(params).length > 32768) {
+		showMsg('err', tr('Request exceeds 32 KiB. Shorten the lists.', 'Запрос превышает 32 КиБ. Сократите списки.'));
+		return;
+	}
+	tgState.busy = true;
+	updateButtons();
+	// Aborting a POST cannot undo a mutation. Keep the job ID across bfcache.
+	$.ajax({
+		url: '/magmucot_api.cgi', type: 'POST', data: params, cache: false,
+		timeout: 25000, dataType: 'json'
+	}).done(function(data) {
+		if (!data || data.ok !== true) {
+			showMsg('err', (data && data.error) || tr('Operation failed.', 'Операция не выполнена.'));
+			return;
+		}
+		cb(data);
+	}).fail(function() {
+		showMsg('err', tr('Could not confirm the operation. Refresh before retrying.', 'Не удалось подтвердить результат. Обновите статус перед повтором.'));
 	}).always(function() {
-		delete tgState.inFlight[key];
-		delete tgState.xhrs[key];
+		tgState.busy = false;
+		updateButtons();
 	});
-}
-
-function formatBytes(n) {
-	var b = parseInt(n, 10);
-	if (isNaN(b) || b < 0) return '0 B';
-	if (b < 1024) return b + ' B';
-	if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
-	if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
-	return (b / 1073741824).toFixed(2) + ' GB';
 }
 
 function setBadge(elId, cls, text) {
@@ -353,83 +345,69 @@ function isTruthy(v) {
 }
 
 function loadStatus() {
+	if (document.hidden) return;
 	apiGet('tg_status', { action: 'threat_status' }, function(err, data) {
-		if (err) {
-			tgState.backoffMs = Math.min(Math.max(tgState.backoffMs * 2, 4000), 30000);
-			showMsg('err', tr('Failed to read Threat Guard status: ', 'Не удалось получить статус Threat Guard: ') + err);
-			return;
-		}
-		tgState.backoffMs = 0;
-		if (!data || data.ok === false) {
-			showMsg('warn', (data && data.error) || tr('Threat Guard helper unavailable.', 'Сервис Threat Guard недоступен.'));
-			return;
-		}
-		var enabled = isTruthy(data.enabled);
-		setBadge('tg_enabled', enabled ? 'mg-ok' : 'mg-warn', enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'));
-		$('#tg_last_update').text(data.last_update || data.updated_at || tr('Never', 'Не выполнялось'));
-		$('#tg_count_v4').text(String(data.count_v4 !== undefined ? data.count_v4 : (data.ipv4_count !== undefined ? data.ipv4_count : 0)));
-		$('#tg_count_v6').text(String(data.count_v6 !== undefined ? data.count_v6 : (data.ipv6_count !== undefined ? data.ipv6_count : 0)));
-		var pkts = data.dropped_packets !== undefined ? data.dropped_packets : (data.drops_packets || 0);
-		var bytes = data.dropped_bytes !== undefined ? data.dropped_bytes : (data.drops_bytes || 0);
-		$('#tg_drops').text(String(pkts) + ' / ' + formatBytes(bytes));
-
-		var rolledBack = isTruthy(data.rollback || data.rolled_back || (data.rollback_status && data.rollback_status !== 'ok' && data.rollback_status !== 'none'));
-		if (rolledBack) {
-			setBadge('tg_rollback', 'mg-danger', tr('Rolled back', 'Откат к прошлому'));
-			$('#tg_rollback_banner').show();
-			$('#tg_rollback_reason').text(data.rollback_reason || data.last_error || tr('Previous working blocklist was preserved after update failure.', 'Предыдущий рабочий список сохранён после ошибки обновления.'));
+		if (err || !data || data.ok !== true) {
+			tgState.backoffMs = Math.min((tgState.backoffMs || 10000) * 2, 60000);
+			showMsg('err', (data && data.error) || tr('Could not read status. Retrying…', 'Не удалось получить статус. Повтор…'));
 		} else {
-			setBadge('tg_rollback', 'mg-ok', tr('Healthy', 'В норме'));
-			$('#tg_rollback_banner').hide();
+			tgState.backoffMs = 0;
+			var active = isTruthy(data.active);
+			var enabled = isTruthy(data.enabled);
+			setBadge('tg_enabled', active ? 'mg-ok' : 'mg-warn', active ? tr('Active', 'Активна') :
+				(enabled ? tr('Enabled, inactive', 'Включена, но не работает') : tr('Disabled', 'Отключена')));
+			var updated = Number(data.last_update);
+			$('#tg_last_update').text(updated > 0 ? new Date(updated * 1000).toLocaleString(IS_RU ? 'ru-RU' : 'en-US') : tr('Never', 'Не выполнялось'));
+			$('#tg_count_v4').text(String(data.entries_v4));
+			$('#tg_count_v6').text(String(data.entries_v6));
+			$('#tg_custom_counts').text((Number(data.allow_v4) + Number(data.allow_v6)) + ' / ' + (Number(data.deny_v4) + Number(data.deny_v6)));
+			setBadge('tg_update_state', data.error ? 'mg-danger' : (data.note || !updated ? 'mg-warn' : 'mg-ok'),
+				data.error ? tr('Failed', 'Ошибка') : (data.note ? tr('See note', 'См. примечание') : (updated ? tr('OK', 'Успешно') : '—')));
+			$('#tg_update_error').text(data.error || '').toggle(Boolean(data.error));
+			$('#tg_note').text(data.note || '').toggle(Boolean(data.note));
 		}
+		schedulePoll();
 	});
 }
 
-function loadConfig() {
-	apiGet('tg_config', { action: 'threat_config' }, function(err, data, raw) {
-		if (err) return;
-		var cfg = {};
-		if (data && data.ok !== false) {
-			cfg = data.config || data;
-		} else if (raw && !data) {
-			cfg = parseKvLines(raw);
-		} else {
+function loadConfig(onlyLists) {
+	if (tgState.destroyed || tgState.inFlight.tg_config) return;
+	if (!onlyLists) tgState.configLoaded = false;
+	tgState.listsLoaded = false;
+	updateButtons();
+	apiGet('tg_config', { action: 'threat_config' }, function(err, cfg) {
+		if (err || !cfg || cfg.ok !== true) {
+			showMsg('err', (cfg && cfg.error) || tr('Could not read settings. Refresh to retry.', 'Не удалось прочитать настройки. Нажмите «Обновить».'));
 			return;
 		}
-		var feeds = (cfg.feeds && typeof cfg.feeds === 'object') ? cfg.feeds : cfg;
-		$('#fd_spamhaus_drop').prop('checked', isTruthy(feeds.feed_spamhaus_drop !== undefined ? feeds.feed_spamhaus_drop : (feeds.spamhaus_drop !== undefined ? feeds.spamhaus_drop : true)));
-		$('#fd_spamhaus_dropv6').prop('checked', isTruthy(feeds.feed_spamhaus_dropv6 !== undefined ? feeds.feed_spamhaus_dropv6 : (feeds.spamhaus_dropv6 !== undefined ? feeds.spamhaus_dropv6 : true)));
-		$('#fd_firehol_l1').prop('checked', isTruthy(feeds.feed_firehol_l1 !== undefined ? feeds.feed_firehol_l1 : feeds.firehol_l1));
-		$('#fd_feodo').prop('checked', isTruthy(feeds.feed_feodo !== undefined ? feeds.feed_feodo : (feeds.feodo !== undefined ? feeds.feodo : true)));
-		$('#fd_urlhaus').prop('checked', isTruthy(feeds.feed_urlhaus !== undefined ? feeds.feed_urlhaus : feeds.urlhaus));
-
-		var keySaved = isTruthy(cfg.urlhaus_auth_key_set || cfg.urlhaus_key_set) ||
-			(cfg.urlhaus_auth_key && cfg.urlhaus_auth_key !== '' && cfg.urlhaus_auth_key !== '0');
-		tgState.urlhausKeySaved = Boolean(keySaved);
-		tgState.urlhausClear = false;
-		$('#fd_urlhaus_key').val('').attr('placeholder',
-			keySaved
-				? tr('(saved — leave unchanged)', '(сохранено — оставить без изменений)')
-				: tr('Optional Abuse.ch Auth-Key', 'Необязательный Auth-Key Abuse.ch')
-		);
-		$('#fd_urlhaus_clear').toggle(Boolean(keySaved));
-
-		var mv4 = parseInt(cfg.maxelem_v4 || 16384, 10);
-		var mv6 = parseInt(cfg.maxelem_v6 || 4096, 10);
-		$('#tg_maxelem_v4').val(String(isNaN(mv4) ? 16384 : mv4));
-		$('#tg_maxelem_v6').val(String(isNaN(mv6) ? 4096 : mv6));
-
-		var sched = String(cfg.schedule || 'daily');
-		if (sched !== 'daily' && sched !== '12h' && sched !== 'weekly') sched = 'daily';
-		$('#tg_schedule').val(sched);
-
-		if (data) {
-			var allow = data.allowlist !== undefined ? data.allowlist : (cfg.allowlist || []);
-			var deny = data.denylist !== undefined ? data.denylist : (cfg.denylist || []);
-			$('#tg_allowlist').val(Array.isArray(allow) ? allow.join('\n') : String(allow || ''));
-			$('#tg_denylist').val(Array.isArray(deny) ? deny.join('\n') : String(deny || ''));
+		if (!onlyLists) {
+			$('#fd_spamhaus_drop').prop('checked', isTruthy(cfg.spamhaus_drop));
+			$('#fd_ipv6').prop('checked', isTruthy(cfg.ipv6));
+			$('#fd_log_drops').prop('checked', isTruthy(cfg.log_drops));
+			$('#fd_firehol_l1').prop('checked', isTruthy(cfg.firehol_l1));
+			$('#fd_feodo').prop('checked', isTruthy(cfg.abusech_feodo));
+			var available = isTruthy(cfg.urlhaus_available);
+			$('#fd_urlhaus').prop('checked', isTruthy(cfg.abusech_urlhaus)).prop('disabled', !available && !isTruthy(cfg.abusech_urlhaus));
+			$('#fd_urlhaus_unavailable').toggle(!available);
+			$('#fd_urlhaus_key').toggle(available);
+			keyStatus(isTruthy(cfg.urlhaus_key_set));
+			$('#tg_maxelem_v4').val(cfg.maxelem4);
+			$('#tg_maxelem_v6').val(cfg.maxelem6);
+			tgState.configLoaded = true;
 		}
+		tgState.listsLoaded = !cfg.lists_omitted && typeof cfg.allowlist === 'string' && typeof cfg.denylist === 'string';
+		$('#tg_allowlist').prop('disabled', !tgState.listsLoaded).val(tgState.listsLoaded ? cfg.allowlist : '');
+		$('#tg_denylist').prop('disabled', !tgState.listsLoaded).val(tgState.listsLoaded ? cfg.denylist : '');
+		$('#tg_lists_unavailable').toggle(!tgState.listsLoaded);
+		updateButtons();
 	});
+}
+
+function keyStatus(saved) {
+	tgState.urlhausClear = false;
+	$('#fd_urlhaus_key').val('').attr('placeholder', saved ?
+		tr('Saved. Leave blank to keep.', 'Сохранён. Пустое поле оставит ключ без изменений.') : 'Abuse.ch Auth-Key');
+	$('#fd_urlhaus_clear').toggle(saved);
 }
 
 function loadLogs() {
@@ -448,109 +426,154 @@ function loadLogs() {
 	});
 }
 
-function validCidrList(raw) {
+function validCidrList(raw, prefix) {
 	var lines = String(raw || '').split(/\r?\n/);
-	var clean = [];
+	var types = { 4: [], 6: [] };
 	for (var i = 0; i < lines.length; i++) {
-		var ln = $.trim(lines[i]);
+		var ln = $.trim(lines[i].replace(/[;#].*$/, ''));
 		if (!ln) continue;
-		if (ln.charAt(0) === '#') {
-			clean.push(ln);
-			continue;
+		var parts = ln.split('/');
+		var ip = parts[0];
+		var v6 = ip.indexOf(':') !== -1;
+		var valid = parts.length === 1 || (parts.length === 2 && /^\d{1,3}$/.test(parts[1]) &&
+			Number(parts[1]) >= (v6 ? 16 : 8) && Number(parts[1]) <= (v6 ? 128 : 32));
+		if (v6) {
+			var halves = ip.split('::');
+			var groups = halves.filter(Boolean).join(':').split(':');
+			valid = valid && halves.length <= 2 && (halves.length === 2 ? groups.length < 8 : groups.length === 8) &&
+				groups.every(function (s) { return /^[0-9a-f]{1,4}$/i.test(s); });
+		} else {
+			var octets = ip.split('.');
+			valid = valid && octets.length === 4 && octets.every(function (s) { return /^\d{1,3}$/.test(s) && Number(s) <= 255; }) &&
+				(parts.length === 1 || parts[1].length <= 2);
 		}
-		if (!/^[0-9a-fA-F.:\/]{3,45}$/.test(ln)) {
-			return { ok: false, bad: ln };
-		}
-		clean.push(ln);
+		if (!valid) return { ok: false, bad: ln };
+		types[v6 ? 6 : 4].push(ln);
 	}
-	return { ok: true, lines: clean };
+	// Every family must be present: a bare prefix clears a previously saved list.
+	var result = [];
+	[4, 6].forEach(function(family) {
+		var values = types[family];
+		if (!values.length) values.push('');
+		values.forEach(function (value) { result.push(prefix + family + ':' + value); });
+	});
+	return { ok: true, lines: result };
 }
 
 function onSimpleAction(action, okMsg) {
 	clearMsg();
-	apiPost('tg_act', { action: action }, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('err', (data && data.error) || err || tr('Operation failed.', 'Операция не выполнена.'));
-			return;
-		}
+	apiPost({ action: action }, function() {
 		showMsg('ok', okMsg);
 		loadStatus();
-		if (action === 'threat_update') loadLogs();
 	});
 }
 
 function onSaveConfig() {
+	if (!tgState.configLoaded) return;
 	clearMsg();
-	var mv4 = parseInt($.trim($('#tg_maxelem_v4').val()), 10);
-	var mv6 = parseInt($.trim($('#tg_maxelem_v6').val()), 10);
-	if (isNaN(mv4) || mv4 < 1024 || mv4 > 524288) {
-		showMsg('err', tr('IPv4 max elements must be 1024–524288.', 'Лимит IPv4: 1024–524288 элементов.'));
+	var mv4 = $('#tg_maxelem_v4').val();
+	var mv6 = $('#tg_maxelem_v6').val();
+	if (!/^\d+$/.test(mv4) || Number(mv4) < 1024 || Number(mv4) > 262144) {
+		showMsg('err', tr('IPv4 max elements must be 1024–262144.', 'Лимит IPv4: 1024–262144 элементов.'));
 		return;
 	}
-	if (isNaN(mv6) || mv6 < 256 || mv6 > 131072) {
-		showMsg('err', tr('IPv6 max elements must be 256–131072.', 'Лимит IPv6: 256–131072 элементов.'));
+	if (!/^\d+$/.test(mv6) || Number(mv6) < 256 || Number(mv6) > 65536) {
+		showMsg('err', tr('IPv6 max elements must be 256–65536.', 'Лимит IPv6: 256–65536 элементов.'));
 		return;
 	}
-	var sched = $('#tg_schedule').val();
-	if (sched !== 'daily' && sched !== '12h' && sched !== 'weekly') sched = 'daily';
 	var keyVal = $('#fd_urlhaus_key').val() || '';
-	if (/[\r\n]/.test(keyVal)) {
-		showMsg('err', tr('Invalid characters in Auth-Key.', 'Недопустимые символы в Auth-Key.'));
+	if (keyVal && !/^[A-Za-z0-9_-]{1,128}$/.test(keyVal)) {
+		showMsg('err', tr('Invalid Auth-Key.', 'Неверный формат Auth-Key.'));
 		return;
 	}
-	var sendKey = '';
-	if (tgState.urlhausClear) sendKey = '';
-	else if (keyVal !== '') sendKey = keyVal;
-	else if (tgState.urlhausKeySaved) sendKey = '__KEEP__';
-
+	// Enable and disable have separate actions that also change live state.
 	var lines = [
-		'feed_spamhaus_drop=' + ($('#fd_spamhaus_drop').is(':checked') ? '1' : '0'),
-		'feed_spamhaus_dropv6=' + ($('#fd_spamhaus_dropv6').is(':checked') ? '1' : '0'),
-		'feed_firehol_l1=' + ($('#fd_firehol_l1').is(':checked') ? '1' : '0'),
-		'feed_feodo=' + ($('#fd_feodo').is(':checked') ? '1' : '0'),
-		'feed_urlhaus=' + ($('#fd_urlhaus').is(':checked') ? '1' : '0'),
-		'urlhaus_auth_key=' + sendKey,
-		'maxelem_v4=' + String(mv4),
-		'maxelem_v6=' + String(mv6),
-		'schedule=' + sched
+		'spamhaus_drop=' + Number($('#fd_spamhaus_drop').prop('checked')),
+		'firehol_l1=' + Number($('#fd_firehol_l1').prop('checked')),
+		'abusech_feodo=' + Number($('#fd_feodo').prop('checked')),
+		'abusech_urlhaus=' + Number($('#fd_urlhaus').prop('checked')),
+		'ipv6=' + Number($('#fd_ipv6').prop('checked')),
+		'log_drops=' + Number($('#fd_log_drops').prop('checked')),
+		'maxelem4=' + Number(mv4),
+		'maxelem6=' + Number(mv6)
 	];
-	apiPost('tg_cfg', { action: 'threat_set_config', config: lines.join('\n') }, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('err', (data && data.error) || err || tr('Failed to save configuration.', 'Не удалось сохранить настройки.'));
-			return;
-		}
-		showMsg('ok', tr('Threat Guard settings saved.', 'Настройки Threat Guard сохранены.'));
-		loadConfig();
+	var keyChanged = Boolean(keyVal || tgState.urlhausClear);
+	if (keyChanged) lines.push('urlhaus_key=' + keyVal);
+	apiPost({ action: 'threat_set_config', config: lines.join('\n') + '\n' }, function() {
+		if (keyChanged && $('#fd_urlhaus_key').val() === keyVal) keyStatus(Boolean(keyVal));
+		showMsg('ok', tr('Settings saved. Update now to apply feed changes.', 'Настройки сохранены. Обновите списки, чтобы применить изменения источников.'));
 		loadStatus();
 	});
 }
 
 function onSaveLists() {
+	if (!tgState.listsLoaded) return;
 	clearMsg();
-	var allowRes = validCidrList($('#tg_allowlist').val());
-	if (!allowRes.ok) {
-		showMsg('err', tr('Invalid allowlist IP/CIDR: ', 'Некорректная запись в списке разрешённых: ') + allowRes.bad);
+	var allowRes = validCidrList($('#tg_allowlist').val(), 'allow');
+	var denyRes = validCidrList($('#tg_denylist').val(), 'deny');
+	if (!allowRes.ok || !denyRes.ok) {
+		showMsg('err', tr('Invalid IP/CIDR: ', 'Некорректный IP/CIDR: ') + (allowRes.bad || denyRes.bad));
 		return;
 	}
-	var denyRes = validCidrList($('#tg_denylist').val());
-	if (!denyRes.ok) {
-		showMsg('err', tr('Invalid denylist IP/CIDR: ', 'Некорректная запись в списке заблокированных: ') + denyRes.bad);
-		return;
-	}
-	var payload = '[allow]\n' + allowRes.lines.join('\n') + '\n[deny]\n' + denyRes.lines.join('\n') + '\n';
-	apiPost('tg_lists', { action: 'threat_set_lists', config: payload }, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('err', (data && data.error) || err || tr('Failed to save custom lists.', 'Не удалось сохранить пользовательские списки.'));
-			return;
-		}
-		showMsg('ok', tr('Custom allowlist and denylist saved.', 'Списки исключений и блокировок сохранены.'));
+	var payload = allowRes.lines.concat(denyRes.lines).join('\n') + '\n';
+	apiPost({ action: 'threat_set_lists', config: payload }, function(data) {
+		var all = data.accepted === data.submitted;
+		showMsg(all ? 'ok' : 'warn', tr('Saved entries: ', 'Сохранено записей: ') + data.accepted + ' / ' + data.submitted +
+			(all ? '' : tr('. Duplicates, protected or invalid ranges are omitted.', '. Дубли, защищённые и некорректные сети исключены.')));
+		loadConfig(true);
 		loadStatus();
 	});
 }
 
+function startUpdate() {
+	clearMsg();
+	apiPost({ action: 'threat_update_start' }, function(data) {
+		if (!data.job_id) {
+			showMsg('err', tr('No update ID received. Refresh status.', 'Номер задания не получен. Обновите статус.'));
+			return;
+		}
+		tgState.jobId = data.job_id;
+		tgState.jobDelay = 3000;
+		showMsg('ok', tr('Updating blocklists…', 'Обновление списков…'));
+		scheduleJob();
+	});
+}
+
+function scheduleJob() {
+	if (tgState.jobTimer) clearTimeout(tgState.jobTimer);
+	if (!tgState.jobId || document.hidden || tgState.destroyed) return;
+	tgState.jobTimer = setTimeout(function() {
+		tgState.jobTimer = null;
+		if (document.hidden || tgState.destroyed) return;
+		apiGet('tg_job', { action: 'job_status', job_id: tgState.jobId }, function(err, data) {
+			if (err || !data) {
+				tgState.jobDelay = Math.min(30000, tgState.jobDelay * 2);
+				showMsg('warn', tr('Update status unknown. Retrying…', 'Статус обновления неизвестен. Повтор…'));
+				scheduleJob();
+				return;
+			}
+			if (data.ok !== false && data.state === 'running') {
+				tgState.jobDelay = 3000;
+				showMsg('ok', tr('Updating blocklists…', 'Обновление списков…'));
+				scheduleJob();
+				return;
+			}
+			tgState.jobId = '';
+			updateButtons();
+			if (data.ok !== false && data.state === 'ok') {
+				showMsg('ok', tr('Blocklist update complete. Check notes below.', 'Обновление завершено. Проверьте примечания ниже.'));
+			} else {
+				showMsg('err', data.log || data.error || tr('Blocklist update failed.', 'Ошибка обновления списков.'));
+			}
+			loadStatus();
+			loadLogs();
+		});
+	}, tgState.jobDelay);
+}
+
 function refreshAll() {
 	loadStatus();
-	loadConfig();
+	loadConfig(false);
 	loadLogs();
 }
 
@@ -559,14 +582,15 @@ function schedulePoll() {
 	if (tgState.destroyed || document.hidden) return;
 	var delay = tgState.backoffMs > 0 ? tgState.backoffMs : 10000;
 	tgState.pollTimer = setTimeout(function() {
+		tgState.pollTimer = null;
 		if (tgState.destroyed || document.hidden) return;
 		loadStatus();
-		schedulePoll();
 	}, delay);
 }
 
 function cleanup() {
 	tgState.destroyed = true;
+	if (tgState.jobTimer) { clearTimeout(tgState.jobTimer); tgState.jobTimer = null; }
 	if (tgState.pollTimer) { clearTimeout(tgState.pollTimer); tgState.pollTimer = null; }
 	for (var k in tgState.xhrs) {
 		if (Object.prototype.hasOwnProperty.call(tgState.xhrs, k)) {
@@ -578,14 +602,13 @@ function cleanup() {
 function bindEvents() {
 	$('#tg_enable_btn').on('click', function() { onSimpleAction('threat_enable', tr('Threat Guard enabled.', 'Threat Guard включён.')); });
 	$('#tg_disable_btn').on('click', function() { onSimpleAction('threat_disable', tr('Threat Guard disabled.', 'Threat Guard отключён.')); });
-	$('#tg_update_btn').on('click', function() { onSimpleAction('threat_update', tr('Blocklist update started/completed.', 'Обновление списков выполнено.')); });
+	$('#tg_update_btn').on('click', startUpdate);
 	$('#tg_refresh_btn').on('click', refreshAll);
 	$('#tg_save_cfg_btn').on('click', onSaveConfig);
 	$('#tg_save_lists_btn').on('click', onSaveLists);
 	$('#tg_logs_btn').on('click', loadLogs);
 	$('#fd_urlhaus_clear').on('click', function() {
 		tgState.urlhausClear = true;
-		tgState.urlhausKeySaved = false;
 		$('#fd_urlhaus_key').val('').attr('placeholder', tr('Will be cleared on Save', 'Будет очищен при сохранении'));
 		$(this).hide();
 	});
@@ -593,24 +616,31 @@ function bindEvents() {
 		if ($(this).val() !== '') tgState.urlhausClear = false;
 	});
 
-	document.addEventListener('visibilitychange', function() {
+	function visibility() {
 		if (document.hidden) {
 			if (tgState.pollTimer) { clearTimeout(tgState.pollTimer); tgState.pollTimer = null; }
+			if (tgState.jobTimer) { clearTimeout(tgState.jobTimer); tgState.jobTimer = null; }
 		} else if (!tgState.destroyed) {
 			loadStatus();
-			schedulePoll();
+			scheduleJob();
 		}
-	});
+	}
+	document.addEventListener('visibilitychange', visibility);
 	window.addEventListener('pagehide', cleanup);
-	$(window).on('unload', cleanup);
+	window.addEventListener('pageshow', function(event) {
+		if (!event.persisted) return;
+		tgState.destroyed = false;
+		if (!tgState.configLoaded || !tgState.listsLoaded) loadConfig(tgState.configLoaded);
+		visibility();
+	});
 }
 
 function initial() {
 	show_menu();
 	applyI18n();
 	bindEvents();
+	updateButtons();
 	refreshAll();
-	schedulePoll();
 }
 </script>
 </head>
@@ -648,11 +678,8 @@ function initial() {
                         <span data-en="Local IPSet blocklists block known malicious IP ranges in the kernel without disabling Broadcom Archer/Flow Cache hardware acceleration. This is NOT a replacement for endpoint antivirus or full DPI/IDS inspection." data-ru="Локальные IPSet-списки блокируют известные вредоносные диапазоны IP на уровне ядра без отключения аппаратного ускорения Broadcom Archer/Flow Cache. Это НЕ замена антивирусу или полноценной системе DPI/IDS.">Local IPSet blocklists block known malicious IP ranges in the kernel without disabling Broadcom Archer/Flow Cache hardware acceleration. This is NOT a replacement for endpoint antivirus or full DPI/IDS inspection.</span>
                       </div>
 
-                      <div id="tg_rollback_banner" class="mg-banner mg-banner-danger" style="display:none;">
-                        <strong data-en="Rollback active:" data-ru="Выполнен откат:">Rollback active:</strong>
-                        <span id="tg_rollback_reason"></span>
-                      </div>
-
+                      <div id="tg_update_error" class="mg-banner mg-banner-danger" style="display:none;"></div>
+                      <div id="tg_note" class="mg-banner" style="display:none;"></div>
                       <div id="tg_msg" class="mg-msg" role="status" aria-live="polite"></div>
 
                       <div class="mg-card">
@@ -678,12 +705,12 @@ function initial() {
                             <div class="mg-stat-val mg-mono" id="tg_count_v6">0</div>
                           </div>
                           <div class="mg-stat">
-                            <div class="mg-stat-label" data-en="Dropped (Packets / Bytes)" data-ru="Заблокировано (пакеты / байты)">Dropped (Packets / Bytes)</div>
-                            <div class="mg-stat-val mg-mono" id="tg_drops">0 / 0 B</div>
+                            <div class="mg-stat-label" data-en="Custom allow / deny" data-ru="Разрешено / запрещено вручную">Custom allow / deny</div>
+                            <div class="mg-stat-val mg-mono" id="tg_custom_counts">—</div>
                           </div>
                           <div class="mg-stat">
-                            <div class="mg-stat-label" data-en="Rollback Status" data-ru="Статус отката">Rollback Status</div>
-                            <div class="mg-stat-val" id="tg_rollback">—</div>
+                            <div class="mg-stat-label" data-en="Last update result" data-ru="Результат обновления">Last update result</div>
+                            <div class="mg-stat-val" id="tg_update_state">—</div>
                           </div>
                         </div>
                         <div class="mg-btn-row">
@@ -694,21 +721,25 @@ function initial() {
                       </div>
 
                       <details class="mg-details">
-                        <summary data-en="Feed Sources, Attribution, Memory Limits &amp; Schedule" data-ru="Источники списков, лицензии, лимиты памяти и расписание">Feed Sources, Attribution, Memory Limits &amp; Schedule</summary>
+                        <summary data-en="Feed Sources, Attribution &amp; Limits" data-ru="Источники списков, лицензии и лимиты памяти">Feed Sources, Attribution &amp; Limits</summary>
                         <div class="mg-details-body">
                           <div class="mg-feed-item">
                             <input type="checkbox" id="fd_spamhaus_drop" />
                             <div class="mg-feed-meta">
-                              <div class="mg-feed-name">Spamhaus DROP (IPv4)</div>
+                              <div class="mg-feed-name">Spamhaus DROP / DROPv6</div>
                               <div class="mg-feed-note" data-en="Free for use with attribution to Spamhaus (spamhaus.org/drop). Blocks hijacked/malicious netblocks." data-ru="Бесплатно с указанием авторства Spamhaus (spamhaus.org/drop). Блокирует скомпрометированные сети.">Free for use with attribution to Spamhaus (spamhaus.org/drop). Blocks hijacked/malicious netblocks.</div>
                             </div>
                           </div>
                           <div class="mg-feed-item">
-                            <input type="checkbox" id="fd_spamhaus_dropv6" />
+                            <input type="checkbox" id="fd_ipv6" />
                             <div class="mg-feed-meta">
-                              <div class="mg-feed-name">Spamhaus DROPv6 (IPv6)</div>
-                              <div class="mg-feed-note" data-en="Free for use with attribution to Spamhaus. IPv6 counterpart to DROP." data-ru="Бесплатно с указанием авторства Spamhaus. Версия DROP для IPv6.">Free for use with attribution to Spamhaus. IPv6 counterpart to DROP.</div>
+                              <label for="fd_ipv6" class="mg-feed-name" data-en="IPv6 protection" data-ru="Защита IPv6">IPv6 protection</label>
+                              <div class="mg-feed-note" data-en="Includes DROPv6 when Spamhaus is enabled. To apply an IPv6 change while active, save, then disable and re-enable Threat Guard. Protection pauses briefly." data-ru="Включает DROPv6, если выбран Spamhaus. Если защита активна, после изменения IPv6 сохраните настройки, отключите и снова включите Threat Guard. Защита ненадолго прервётся.">Includes DROPv6 when Spamhaus is enabled. To apply an IPv6 change while active, save, then disable and re-enable Threat Guard. Protection pauses briefly.</div>
                             </div>
+                          </div>
+                          <div class="mg-feed-item">
+                            <input type="checkbox" id="fd_log_drops" />
+                            <label for="fd_log_drops" class="mg-feed-name" data-en="Log dropped packets" data-ru="Записывать заблокированные пакеты в журнал">Log dropped packets</label>
                           </div>
                           <div class="mg-feed-item">
                             <input type="checkbox" id="fd_firehol_l1" />
@@ -728,9 +759,10 @@ function initial() {
                             <input type="checkbox" id="fd_urlhaus" />
                             <div class="mg-feed-meta">
                               <div class="mg-feed-name">Abuse.ch URLhaus</div>
-                              <div class="mg-feed-note" data-en="Fair use — optional Auth-Key may be required by abuse.ch API policies." data-ru="Fair use — может потребоваться опциональный Auth-Key согласно политике API abuse.ch.">Fair use — optional Auth-Key may be required by abuse.ch API policies.</div>
+                              <div class="mg-feed-note" data-en="Requires a configured IP feed and an Auth-Key." data-ru="Нужны настроенный источник IP-адресов и Auth-Key.">Requires a configured IP feed and an Auth-Key.</div>
+                              <div id="fd_urlhaus_unavailable" class="mg-feed-note" style="display:none;" data-en="No URLhaus IP feed is configured on this router." data-ru="Источник IP-адресов URLhaus на роутере не настроен."></div>
                               <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-                                <input type="password" id="fd_urlhaus_key" class="mg-input" maxlength="128" autocomplete="off" data-ph-en="Optional Abuse.ch Auth-Key" data-ph-ru="Необязательный Auth-Key Abuse.ch" placeholder="Optional Abuse.ch Auth-Key" />
+                                <input type="password" id="fd_urlhaus_key" class="mg-input" maxlength="128" autocomplete="off" placeholder="Abuse.ch Auth-Key" />
                                 <button type="button" id="fd_urlhaus_clear" class="mg-btn mg-btn-sm mg-btn-danger" style="display:none;" data-en="Clear Key" data-ru="Очистить ключ">Clear Key</button>
                               </div>
                             </div>
@@ -739,17 +771,10 @@ function initial() {
                           <div class="mg-subdivider"></div>
                           <div class="mg-form-grid">
                             <label for="tg_maxelem_v4" data-en="Max Elements (IPv4)" data-ru="Лимит элементов (IPv4)">Max Elements (IPv4)</label>
-                            <input type="number" id="tg_maxelem_v4" class="mg-input mg-input-sm" min="1024" max="524288" value="16384" />
+                            <input type="number" id="tg_maxelem_v4" class="mg-input mg-input-sm" min="1024" max="262144" value="16384" />
 
                             <label for="tg_maxelem_v6" data-en="Max Elements (IPv6)" data-ru="Лимит элементов (IPv6)">Max Elements (IPv6)</label>
-                            <input type="number" id="tg_maxelem_v6" class="mg-input mg-input-sm" min="256" max="131072" value="4096" />
-
-                            <label for="tg_schedule" data-en="Update Schedule" data-ru="Расписание обновлений">Update Schedule</label>
-                            <select id="tg_schedule" class="mg-select mg-input-sm">
-                              <option value="12h" data-en="Every 12 hours" data-ru="Каждые 12 часов">Every 12 hours</option>
-                              <option value="daily" data-en="Daily" data-ru="Ежедневно">Daily</option>
-                              <option value="weekly" data-en="Weekly" data-ru="Еженедельно">Weekly</option>
-                            </select>
+                            <input type="number" id="tg_maxelem_v6" class="mg-input mg-input-sm" min="256" max="65536" value="4096" />
                           </div>
                           <div class="mg-muted" style="margin-top:8px;" data-en="Conservative defaults (16384 IPv4 / 4096 IPv6) protect RT-BE58U kernel RAM (1 GB RAM / 256 MB NAND). Rollback backups are compressed and kept minimal." data-ru="Консервативные лимиты (16384 IPv4 / 4096 IPv6) берегут оперативную память ядра RT-BE58U (1 ГБ RAM / 256 МБ NAND). Резервные копии для отката сжаты и минимальны по объёму.">Conservative defaults (16384 IPv4 / 4096 IPv6) protect RT-BE58U kernel RAM (1 GB RAM / 256 MB NAND). Rollback backups are compressed and kept minimal.</div>
                           <div class="mg-btn-row">
@@ -760,7 +785,8 @@ function initial() {
 
                       <div class="mg-card">
                         <div class="mg-card-title" data-en="Custom Allowlist &amp; Denylist (IP / CIDR)" data-ru="Свои списки разрешённых и заблокированных IP / CIDR">Custom Allowlist &amp; Denylist (IP / CIDR)</div>
-                        <div class="mg-muted" style="margin-bottom:8px;" data-en="One IPv4/IPv6 address or CIDR per line (# comments allowed). RFC1918, loopback, LAN subnet, and WAN gateway are automatically protected against lockout." data-ru="По одному IPv4/IPv6 или CIDR на строку (допустимы комментарии #). RFC1918, loopback, подсеть LAN и шлюз WAN автоматически защищены от блокировки.">One IPv4/IPv6 address or CIDR per line (# comments allowed). RFC1918, loopback, LAN subnet, and WAN gateway are automatically protected against lockout.</div>
+                        <div class="mg-muted" style="margin-bottom:8px;" data-en="One IPv4/IPv6 address or CIDR per line (# comments allowed). RFC1918, loopback, the router’s LAN and WAN addresses are automatically protected against lockout." data-ru="По одному IPv4/IPv6 или CIDR на строку (допустимы комментарии #). RFC1918, loopback, адреса LAN и WAN роутера автоматически защищены от блокировки.">One IPv4/IPv6 address or CIDR per line (# comments allowed). RFC1918, loopback, the router’s LAN and WAN addresses are automatically protected against lockout.</div>
+                        <div id="tg_lists_unavailable" class="mg-banner" style="display:none;" data-en="Lists not returned or too large to edit. Existing lists are preserved." data-ru="Списки не получены или слишком велики. Ваши записи сохранены."></div>
                         <div class="mg-two-col">
                           <div>
                             <label for="tg_allowlist" style="font-weight:600;display:block;margin-bottom:4px;" data-en="Allowlist (never block)" data-ru="Белый список (не блокировать)">Allowlist (never block)</label>
