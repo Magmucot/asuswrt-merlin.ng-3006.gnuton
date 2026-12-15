@@ -233,6 +233,7 @@ var tsState = {
 	vnTab: 'hourly',
 	vnIface: '',
 	chart: null,
+	backoff: 0,
 	destroyed: false
 };
 
@@ -608,22 +609,25 @@ function fetchTraffic() {
 		if (tsState.destroyed) return;
 		if (!d || d.ok === false) {
 			showError((d && d.error) ? String(d.error) : tr('Failed to load traffic statistics.', 'Не удалось загрузить статистику трафика.'));
-			schedulePoll(6000);
+			tsState.backoff = Math.min(60000, (tsState.backoff || 3000) * 2);
+			schedulePoll(tsState.backoff);
 			return;
 		}
 		hideError();
+		tsState.backoff = 0;
 		tsState.lastData = d;
 		if (d.hw_accel_caveat) $('#ts_caveat_banner').addClass('is-visible is-warn');
 		else $('#ts_caveat_banner').removeClass('is-visible');
 		renderInterfaces(normalizeInterfaces(d.interfaces || d.ifaces || []), Date.now());
-		renderArp(d.arp || d.devices || d.clients || []);
+		renderArp((d.arp && d.arp.devices) || d.arp || d.devices || d.clients || []);
 		renderVnstat(d);
 		$('#ts_updated').text(tr('Updated:', 'Обновлено:') + ' ' + new Date().toLocaleTimeString());
 		schedulePoll(4000);
 	}).fail(function () {
 		if (tsState.destroyed) return;
 		showError(tr('Cannot reach /magmucot_api.cgi. Retrying...', 'Нет ответа от /magmucot_api.cgi. Повтор...'));
-		schedulePoll(6000);
+		tsState.backoff = Math.min(60000, (tsState.backoff || 3000) * 2);
+		schedulePoll(tsState.backoff);
 	}).always(function () {
 		tsState.inFlight = false;
 	});
@@ -659,7 +663,11 @@ function initial() {
 	});
 	document.addEventListener('visibilitychange', onVisibilityChange);
 	window.addEventListener('pagehide', cleanup);
-	window.addEventListener('unload', cleanup);
+	window.addEventListener('pageshow', function (event) {
+		if (!event.persisted) return;
+		tsState.destroyed = false;
+		onVisibilityChange();
+	});
 	fetchTraffic();
 }
 </script>

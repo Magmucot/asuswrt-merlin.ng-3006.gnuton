@@ -36,28 +36,22 @@ fail() {
 }
 
 json_esc() {
-	printf '%s' "${1:-}" | awk '
+	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
 	BEGIN {
-		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
-		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
-		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+		slash = sprintf("%c", 92)
+		quote = sprintf("%c", 34)
+		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		esc[slash] = slash slash; esc[quote] = slash quote
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"
 	}
 	{
-		if (NR > 1) printf "\\n"
-		line = $0
-		gsub(/\\/, "\\\\", line)
-		gsub(/"/, "\\\"", line)
-		if (line ~ /[\001-\037]/) {
-			out = ""
-			len = length(line)
-			for (i = 1; i <= len; i++) {
-				c = substr(line, i, 1)
-				if (c in ctrl) out = out ctrl[c]
-				else out = out c
-			}
-			line = out
+		if (NR > 1) printf "%sn", slash
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			printf "%s", ((c in esc) ? esc[c] : c)
 		}
-		printf "%s", line
 	}'
 }
 
@@ -740,18 +734,35 @@ cmd_iperf_client() {
 	ip_bin=$(find_iperf3 || true)
 	[ -n "$ip_bin" ] || fail "iperf3 not installed"
 
+	# The shared magmucot-svc worker owns the asynchronous job and exit code.
+	# Hold the speed lock for admission only: status and cancel must still work
+	# while the test is in progress, including the legacy synchronous CLI.
+	if test_running; then fail "speedtest already running"; fi
 	tmp_out="$RUN_DIR/iperf-client.$$"
 	tmp_err="$RUN_DIR/iperf-err.$$"
+	cleanup_iperf_client() {
+		rm -f "$tmp_out" "$tmp_err"
+		if [ -s "$PID_FILE" ] && read -r owner < "$PID_FILE" && [ "$owner" = "$$" ]; then
+			rm -f "$CHILD_PID_FILE" "$MODE_FILE" "$PID_FILE"
+		fi
+	}
+	trap cleanup_iperf_client EXIT
+	trap 'fail "iperf3 client cancelled"' INT TERM
+	set_last_error ""
+	printf 'iperf-client\n' > "$MODE_FILE"
+	printf '%s\n' "$$" > "$PID_FILE"
+	"$ip_bin" -c "$c_target" -p "$c_port" -t "$c_dur" -J 9>&- </dev/null >"$tmp_out" 2>"$tmp_err" &
+	c_pid=$!
+	printf '%s\n' "$c_pid" > "$CHILD_PID_FILE"
+	exec 9>&-
 	rc=0
-	"$ip_bin" -c "$c_target" -p "$c_port" -t "$c_dur" -J </dev/null >"$tmp_out" 2>"$tmp_err" || rc=$?
+	wait "$c_pid" || rc=$?
 	if [ "$rc" -ne 0 ] || [ ! -s "$tmp_out" ]; then
 		err_msg=$(head -n 1 "$tmp_err" 2>/dev/null || true)
-		rm -f "$tmp_out" "$tmp_err"
 		set_last_error "${err_msg:-iperf3 client failed (exit $rc)}"
 		fail "${err_msg:-iperf3 client failed (exit $rc)}"
 	fi
 	parsed=$(parse_iperf3_json "$tmp_out" || true)
-	rm -f "$tmp_out" "$tmp_err"
 	if [ -z "$parsed" ]; then
 		set_last_error "failed to parse iperf3 JSON output"
 		fail "failed to parse iperf3 JSON output"

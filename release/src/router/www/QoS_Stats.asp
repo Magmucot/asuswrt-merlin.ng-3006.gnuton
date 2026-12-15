@@ -172,7 +172,8 @@ function initial(){
 
 		// Do we get tracked connections?
 		if (!check_bwdpi_engine_status()) {
-			document.getElementById('no_stats_notice').style.display = "";
+			if (qos_type !== 9 || typeof based_modelid === "undefined" || based_modelid !== "RT-BE58U")
+				document.getElementById('no_stats_notice').style.display = "";
 			document.getElementById('frequency_tr').style.display = "none";
 			return;
 		}
@@ -465,27 +466,40 @@ function redraw() {
 }
 
 
+var qosGone = false, qosBusy = false;
 function get_data() {
-	if (timedEvent) {
-		clearTimeout(timedEvent);
-		timedEvent = 0;
-	}
-
+	clearTimeout(timedEvent);
+	timedEvent = 0;
+	if (qosGone || document.hidden || qosBusy) return;
+	qosBusy = true;
 	$.ajax({
 		url: '/ajax_gettcdata.asp',
 		dataType: 'script',
-		error: function(xhr){
-			setTimeout(get_data, 3000);
-		},
+		timeout: 10000,
 		success: function(response){
+			if (qosGone || document.hidden) return;
 			if (qos_type == 0 || qos_type == 1 || qos_type == 3) redraw();
 			if (check_bwdpi_engine_status()) draw_conntrack_table();
-			if (refreshRate > 0)
-				timedEvent = setTimeout("get_data();", refreshRate * 1000);
+		},
+		complete: function(){
+			qosBusy = false;
+			if (!qosGone && !document.hidden && refreshRate > 0)
+				timedEvent = setTimeout(get_data, refreshRate * 1000);
 		}
 	});
 }
 
+function resumeQos() {
+	clearTimeout(timedEvent);
+	if (refreshRate > 0) get_data();
+}
+document.addEventListener("visibilitychange", resumeQos);
+window.addEventListener("pagehide", function() { qosGone = true; clearTimeout(timedEvent); });
+window.addEventListener("pageshow", function(event) {
+	if (!event.persisted) return;
+	qosGone = false;
+	resumeQos();
+});
 
 function draw_chart(data_array, ctx, pie) {
 	var code = '<table><thead style="text-align:left;"><tr><th style="padding-left:5px;">Class</th><th style="padding-left:5px;">Total</th><th style="padding-left:20px;">Rate</th><th style="padding-left:20px;">Packet rate</th></tr></thead>';
@@ -689,47 +703,62 @@ function draw_chart(data_array, ctx, pie) {
 		document.getElementById("cake_diag_egress_th").textContent = "Исходящий (Upload)";
 		document.getElementById("cake_diag_ingress_th").textContent = "Входящий (Download)";
 	}
-	var cakeTimer = null;
-	var cakeInFlight = false;
-	function fmtQ(q) {
-		if (!q) return isRu ? "Нет активного qdisc" : "No active qdisc";
-		var parts = [];
-		parts.push((q.qdisc || "?") + (q.ifname ? " (" + q.ifname + ")" : ""));
-		if (q.bytes !== undefined) parts.push("Bytes: " + q.bytes);
-		if (q.packets !== undefined) parts.push("Pkts: " + q.packets);
-		if (q.dropped !== undefined) parts.push("Dropped: " + q.dropped);
-		if (q.overlimits !== undefined) parts.push("Overlimits: " + q.overlimits);
-		if (q.backlog !== undefined) parts.push("Backlog: " + q.backlog);
-		if (q.ecn_marks !== undefined) parts.push("ECN: " + q.ecn_marks);
-		return parts.join(" | ");
+	var cakeTimer = null, cakeInFlight = false, cakeGone = false, cakeDelay = 5000;
+	function fmtQueues(queues, iface) {
+		if (!Array.isArray(queues) || !queues.length)
+			return isRu ? "Нет активного qdisc" : "No active qdisc";
+		return queues.map(function(q) {
+			var dev = q.dev || q.ifname || iface;
+			var parts = [(q.kind || q.qdisc || "?") + (dev ? " (" + dev + ")" : "")];
+			function field(en, ru, value, fallback) {
+				if (value === undefined) value = fallback;
+				if (value !== undefined) parts.push((isRu ? ru : en) + ": " + value);
+			}
+			field("Bytes", "Байты", q.bytes, q.sent_bytes);
+			field("Pkts", "Пакеты", q.packets, q.sent_packets);
+			field("Dropped", "Потери", q.dropped, q.drops);
+			field("Overlimits", "Превышения", q.overlimits);
+			field("Backlog", "В очереди", q.backlog, q.backlog_bytes);
+			field("ECN", "ECN", q.ecn_marks);
+			return parts.join(" | ");
+		}).join(" ; ");
+	}
+	function accel(flag) {
+		if (flag != "1" && flag != "0") return "?";
+		return isRu ? (flag == "1" ? "выкл." : "вкл.") : (flag == "1" ? "off" : "on");
 	}
 	function pollCake() {
-		if (document.hidden || cakeInFlight) { cakeTimer = setTimeout(pollCake, 5000); return; }
+		clearTimeout(cakeTimer);
+		if (document.hidden || cakeGone || cakeInFlight) return;
 		cakeInFlight = true;
+		var ok = false;
 		$.ajax({
 			url: "/magmucot_api.cgi?action=stats_qos",
 			dataType: "json",
 			timeout: 4000,
 			success: function(d) {
-				if (!d) return;
-				var st = (d.status || "unknown") + " | FC=" + (d.fc_disable == "1" ? "off" : "on") + " | Archer=" + (d.runner_disable == "1" ? "off" : "on");
-				document.getElementById("cake_diag_status").textContent = st;
-				document.getElementById("cake_diag_egress").textContent = fmtQ(d.egress);
-				document.getElementById("cake_diag_ingress").textContent = fmtQ(d.ingress);
+				if (cakeGone || !d || d.ok === false) return;
+				ok = true;
+				document.getElementById("cake_diag_status").textContent =
+					(d.cake_status || (isRu ? "нет данных" : "unknown")) +
+					" | FC=" + accel(d.fc_disable) + " | Archer=" + accel(d.runner_disable);
+				document.getElementById("cake_diag_egress").textContent = fmtQueues(d.wan_qdiscs, d.wan_if);
+				document.getElementById("cake_diag_ingress").textContent = fmtQueues(d.ifb_qdiscs, d.ifb_if);
 			},
 			complete: function() {
 				cakeInFlight = false;
-				cakeTimer = setTimeout(pollCake, 5000);
+				cakeDelay = ok ? 5000 : Math.min(60000, cakeDelay * 2);
+				if (!document.hidden && !cakeGone) cakeTimer = setTimeout(pollCake, cakeDelay);
 			}
 		});
 	}
-	document.addEventListener("visibilitychange", function() {
-		if (!document.hidden && !cakeInFlight) {
-			if (cakeTimer) clearTimeout(cakeTimer);
-			pollCake();
-		}
+	document.addEventListener("visibilitychange", pollCake);
+	window.addEventListener("pagehide", function() { cakeGone = true; clearTimeout(cakeTimer); });
+	window.addEventListener("pageshow", function(event) {
+		if (!event.persisted) return;
+		cakeGone = false;
+		pollCake();
 	});
-	window.addEventListener("pagehide", function() { if (cakeTimer) clearTimeout(cakeTimer); });
 	pollCake();
 })();
 </script>

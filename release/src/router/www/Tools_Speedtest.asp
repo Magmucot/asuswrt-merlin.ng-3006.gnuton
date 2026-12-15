@@ -293,6 +293,13 @@ var spState = {
 	pollTimer: null,
 	inFlight: false,
 	statusData: null,
+	clientPending: false,
+	jobId: '',
+	jobTimer: null,
+	jobInFlight: false,
+	jobBackoff: 0,
+	jobError: '',
+	backoff: 0,
 	destroyed: false
 };
 
@@ -344,7 +351,7 @@ function applyStaticI18n() {
 	$('#sp_iperf_cli_title').text(tr('iperf3 Client Test (to LAN host)', 'Клиентский тест iperf3 (до узла LAN)'));
 	$('#sp_lbl_icli_target').text(tr('LAN Target IPv4', 'IPv4-адрес узла LAN'));
 	$('#sp_lbl_icli_port').text(tr('Port (1024–65535)', 'Порт (1024–65535)'));
-	$('#sp_lbl_icli_dur').text(tr('Duration (3–30 s)', 'Длительность (3–30 с)'));
+	$('#sp_lbl_icli_dur').text(tr('Duration (1–30 s)', 'Длительность (1–30 с)'));
 	$('#sp_icli_start').text(tr('Run Client Test', 'Запустить клиент'));
 	$('#sp_icli_cancel').text(tr('Cancel', 'Отмена'));
 	$('#sp_iperf_hint').text(
@@ -418,8 +425,10 @@ function runLanSpeedtest() {
 					signal: sig
 				}).then(function (r) {
 					if (!r.ok) throw new Error('HTTP ' + r.status);
-					return r.text();
-				}).then(function () {
+					return r.json();
+				}).then(function (ping) {
+					if (!ping || ping.ok !== true || ping.mode !== 'ping')
+						throw new Error(tr('Invalid ping response.', 'Некорректный ответ на пинг.'));
 					var dt = performance.now() - t0;
 					if (isFinite(dt) && dt >= 0) pingSamples.push(dt);
 				});
@@ -449,6 +458,8 @@ function runLanSpeedtest() {
 			if (!r.ok) throw new Error('HTTP ' + r.status);
 			return r.arrayBuffer();
 		}).then(function (ab) {
+			if (!ab || ab.byteLength !== LAN_TEST_BYTES)
+				throw new Error(tr('Incomplete download.', 'Тестовые данные загружены не полностью.'));
 			var dlSec = Math.max((performance.now() - dlStart) / 1000, 0.001);
 			dlMbps = (ab.byteLength * 8) / (dlSec * 1e6);
 			$('#sp_lan_dl').text(dlMbps.toFixed(2) + ' Mbps');
@@ -470,12 +481,14 @@ function runLanSpeedtest() {
 			return r.json();
 		}).then(function (res) {
 			var ulClientMs = Math.max(performance.now() - ulStart, 1);
-			var bytes = (res && Number(res.bytes) > 0) ? Number(res.bytes) : LAN_TEST_BYTES;
+			if (!res || res.ok !== true || res.mode !== 'upload' || res.bytes !== LAN_TEST_BYTES)
+				throw new Error(tr('Incomplete upload.', 'Тестовые данные отправлены не полностью.'));
 			var useMs = (res && Number(res.ms) > 10 && Number(res.ms) < ulClientMs * 2) ? Number(res.ms) : ulClientMs;
-			ulMbps = (bytes * 8) / ((useMs / 1000) * 1e6);
+			ulMbps = (LAN_TEST_BYTES * 8) / ((useMs / 1000) * 1e6);
 			$('#sp_lan_ul').text(ulMbps.toFixed(2) + ' Mbps');
 		});
 	}).then(function () {
+		$('#sp_lan_cancel').prop('disabled', true);
 		setLanProgress(95, tr('Saving result...', 'Сохранение результата...'));
 		return new Promise(function (resolve) {
 			$.ajax({
@@ -490,9 +503,16 @@ function runLanSpeedtest() {
 					jitter: fmtDec(jitter)
 				},
 				timeout: 15000
-			}).always(resolve);
+			}).done(function (d) {
+				// record-lan returns the history entry, not an {ok:true} envelope.
+				resolve(!!d && d.ok !== false && d.mode === 'lan');
+			}).fail(function () { resolve(false); });
 		});
-	}).then(function () {
+	}).then(function (saved) {
+		if (!saved) {
+			setLanProgress(100, tr('LAN speed measured but not saved.', 'Скорость LAN измерена, но результат не сохранён.'));
+			return;
+		}
 		setLanProgress(100, tr('LAN speedtest completed and recorded.', 'Тест скорости LAN завершён и сохранён.'));
 		fetchStatus();
 	}).catch(function (err) {
@@ -567,31 +587,81 @@ function renderStatus(d) {
 	if (!libreInstalled) $('#sp_wan_missing').addClass('is-visible is-warn');
 	else $('#sp_wan_missing').removeClass('is-visible');
 
-	var running = Boolean(d.running || d.state === 'running');
-	var iperfSrv = Boolean(d.iperf_server_running || (d.iperf_server && d.iperf_server.running));
+	var running = Boolean(d.running);
+	var busy = running || spState.clientPending || !!spState.jobId;
+	var iperfSrv = Boolean(d.iperf_running);
+	var noIperf = d.iperf_installed === false;
 
-	$('#sp_wan_start').prop('disabled', !libreInstalled || running);
-	$('#sp_wan_cancel').prop('disabled', !running);
-	$('#sp_isrv_start').prop('disabled', iperfSrv);
+	$('#sp_wan_start').prop('disabled', !libreInstalled || busy);
+	$('#sp_wan_cancel').prop('disabled', !running || d.mode !== 'internet');
+	$('#sp_isrv_start').prop('disabled', noIperf || iperfSrv);
 	$('#sp_isrv_stop').prop('disabled', !iperfSrv);
-	$('#sp_icli_start').prop('disabled', running);
-	$('#sp_icli_cancel').prop('disabled', !running);
+	$('#sp_icli_start').prop('disabled', noIperf || busy);
+	$('#sp_icli_cancel').prop('disabled', !running || d.mode !== 'iperf-client');
 
-	var wanStateText = running
-		? (tr('Running', 'Выполняется') + (d.active_mode ? ' (' + d.active_mode + ')' : '') + (d.message ? ': ' + d.message : ''))
-		: (d.last_error ? tr('Error: ', 'Ошибка: ') + d.last_error : tr('Idle', 'Ожидание'));
-	$('#sp_wan_status').text(wanStateText);
+	$('#sp_wan_status').text(running
+		? tr('Running', 'Выполняется') + (d.mode ? ' (' + d.mode + ')' : '')
+		: (d.last_error ? tr('Error: ', 'Ошибка: ') + d.last_error : tr('Idle', 'Ожидание')));
+	$('#sp_isrv_status').text(iperfSrv
+		? tr('Running on LAN port ', 'Работает на LAN-порту ') + String(d.iperf_port)
+		: (noIperf ? tr('iperf3 is not installed', 'iperf3 не установлен') : tr('Stopped', 'Остановлен')));
 
-	var isrvText = iperfSrv
-		? tr('Running on LAN port ', 'Работает на LAN-порту ') + String((d.iperf_server && d.iperf_server.port) || d.iperf_port || $('#sp_isrv_port').val())
-		: tr('Stopped', 'Остановлен');
-	$('#sp_isrv_status').text(isrvText);
-
-	if (d.last_output || d.iperf_output) {
-		$('#sp_iperf_out').text(String(d.iperf_output || d.last_output)).show();
+	var hist = Array.isArray(d.history) ? d.history : [];
+	var out = spState.jobError;
+	if (spState.clientPending || spState.jobId || (running && d.mode === 'iperf-client')) {
+		out = tr('Client test in progress…', 'Выполняется клиентский тест…');
+	} else if (!out) {
+		for (var i = hist.length - 1; i >= 0; i--) {
+			var h = hist[i];
+			if (!h || h.mode !== 'iperf-client') continue;
+			out = fmtTs(h.timestamp) + ' · ' + h.server + '\n' +
+				tr('Download: ', 'Приём: ') + fmtOpt(h.download_mbps, '') + ' · ' +
+				tr('Upload: ', 'Передача: ') + fmtOpt(h.upload_mbps, '') + tr(' Mbps', ' Мбит/с');
+			break;
+		}
 	}
-	renderHistory(d.history || d.runs || []);
-	return running || iperfSrv;
+	$('#sp_iperf_out').text(out).toggle(!!out);
+	renderHistory(hist);
+	return busy || iperfSrv;
+}
+
+function scheduleJobPoll(delay) {
+	clearTimeout(spState.jobTimer);
+	spState.jobTimer = null;
+	if (!spState.jobId || spState.destroyed || document.hidden || spState.jobInFlight) return;
+	spState.jobTimer = setTimeout(pollIperfJob, Math.max(3000, delay));
+}
+
+function pollIperfJob() {
+	var jid = spState.jobId;
+	spState.jobTimer = null;
+	if (!jid || spState.destroyed || document.hidden || spState.jobInFlight) return;
+	spState.jobInFlight = true;
+	$.ajax({
+		url: '/magmucot_api.cgi',
+		method: 'GET',
+		data: { action: 'job_status', job_id: jid },
+		dataType: 'json',
+		cache: false,
+		timeout: 15000
+	}).done(function (d) {
+		if (spState.destroyed || spState.jobId !== jid) return;
+		spState.jobBackoff = 0;
+		if (d && d.ok !== false && d.state === 'running') return;
+		spState.jobId = '';
+		if (!d || d.ok === false || d.state !== 'ok') {
+			spState.jobError = (d && (d.log || d.error)) || tr('iperf3 test failed.', 'Тест iperf3 завершился ошибкой.');
+			showBanner('danger', spState.jobError);
+		} else {
+			showBanner('ok', tr('iperf3 test completed.', 'Тест iperf3 завершён.'));
+		}
+		fetchStatus();
+	}).fail(function () {
+		spState.jobBackoff = Math.min(60000, (spState.jobBackoff || 3000) * 2);
+	}).always(function () {
+		spState.jobInFlight = false;
+		scheduleJobPoll(spState.jobBackoff);
+	});
 }
 
 function schedulePoll(delayMs) {
@@ -617,20 +687,30 @@ function fetchStatus() {
 	}).done(function (d) {
 		if (spState.destroyed) return;
 		if (!d || d.ok === false) {
-			schedulePoll(6000);
+			spState.backoff = Math.min(60000, (spState.backoff || 3000) * 2);
+			schedulePoll(spState.backoff);
 			return;
 		}
+		spState.backoff = 0;
 		var active = renderStatus(d);
 		schedulePoll(active ? 3000 : 12000);
 	}).fail(function () {
 		if (spState.destroyed) return;
-		schedulePoll(6000);
+		spState.backoff = Math.min(60000, (spState.backoff || 3000) * 2);
+		schedulePoll(spState.backoff);
 	}).always(function () {
 		spState.inFlight = false;
 	});
 }
 
 function postSpeedAction(data, okMsg) {
+	var client = data.action === 'speed_iperf_client_start';
+	if (client) {
+		if (spState.clientPending || spState.jobId) return;
+		spState.clientPending = true;
+		spState.jobError = '';
+		$('#sp_icli_start, #sp_wan_start').prop('disabled', true);
+	}
 	hideBanner();
 	$.ajax({
 		url: '/magmucot_api.cgi',
@@ -639,14 +719,24 @@ function postSpeedAction(data, okMsg) {
 		data: data,
 		timeout: 20000
 	}).done(function (d) {
-		if (!d || d.ok === false) {
+		if (!d || d.ok === false || (client && !d.job_id)) {
 			showBanner('danger', (d && d.error) ? String(d.error) : tr('Command failed.', 'Команда не выполнена.'));
 			return;
+		}
+		if (client) {
+			spState.jobId = d.job_id;
+			spState.jobBackoff = 0;
+			scheduleJobPoll(3000);
 		}
 		if (okMsg) showBanner('ok', okMsg);
 		fetchStatus();
 	}).fail(function () {
 		showBanner('danger', tr('Request failed. Check router connectivity.', 'Ошибка запроса. Проверьте связь с роутером.'));
+	}).always(function () {
+		if (!client) return;
+		spState.clientPending = false;
+		if (spState.statusData) renderStatus(spState.statusData);
+		else fetchStatus();
 	});
 }
 
@@ -703,7 +793,7 @@ function startIperfClient() {
 	var target = String($('#sp_icli_target').val() || '').trim();
 	var port = parseInt($('#sp_icli_port').val(), 10);
 	var dur = parseInt($('#sp_icli_dur').val(), 10);
-	if (!isValidIpv4(target)) {
+	if (!isValidIpv4(target) || !/^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(target) || /(^|\.)0\d/.test(target)) {
 		showBanner('danger', tr('Enter a valid LAN IPv4 address.', 'Введите корректный IPv4-адрес узла LAN.'));
 		return;
 	}
@@ -711,12 +801,12 @@ function startIperfClient() {
 		showBanner('danger', tr('Port must be between 1024 and 65535.', 'Порт должен быть от 1024 до 65535.'));
 		return;
 	}
-	if (!isFinite(dur) || dur < 3 || dur > 30) {
-		showBanner('danger', tr('Duration must be between 3 and 30 seconds.', 'Длительность должна быть от 3 до 30 секунд.'));
+	if (!isFinite(dur) || dur < 1 || dur > 30) {
+		showBanner('danger', tr('Duration must be between 1 and 30 seconds.', 'Длительность должна быть от 1 до 30 секунд.'));
 		return;
 	}
 	postSpeedAction({
-		action: 'speed_iperf_client',
+		action: 'speed_iperf_client_start',
 		target: target,
 		port: String(port),
 		duration: String(dur)
@@ -725,15 +815,18 @@ function startIperfClient() {
 
 function cleanup() {
 	spState.destroyed = true;
+	clearTimeout(spState.jobTimer);
 	if (spState.pollTimer) { clearTimeout(spState.pollTimer); spState.pollTimer = null; }
 	cancelLanSpeedtest();
 }
 
 function onVisibilityChange() {
 	if (document.hidden) {
+		clearTimeout(spState.jobTimer);
 		if (spState.pollTimer) { clearTimeout(spState.pollTimer); spState.pollTimer = null; }
 	} else if (!spState.destroyed) {
 		fetchStatus();
+		scheduleJobPoll(3000);
 	}
 }
 
@@ -758,7 +851,11 @@ function initial() {
 
 	document.addEventListener('visibilitychange', onVisibilityChange);
 	window.addEventListener('pagehide', cleanup);
-	window.addEventListener('unload', cleanup);
+	window.addEventListener('pageshow', function (event) {
+		if (!event.persisted) return;
+		spState.destroyed = false;
+		onVisibilityChange();
+	});
 	loadServers();
 	fetchStatus();
 }
@@ -882,7 +979,7 @@ function initial() {
                           </div>
                           <div class="mag-field">
                             <label for="sp_icli_dur" id="sp_lbl_icli_dur">Duration (s)</label>
-                            <input type="number" id="sp_icli_dur" min="3" max="30" value="10" />
+                            <input type="number" id="sp_icli_dur" min="1" max="30" value="10" />
                           </div>
                           <div class="mag-actions">
                             <button type="button" class="mag-btn mag-btn-primary" id="sp_icli_start">Run Client Test</button>

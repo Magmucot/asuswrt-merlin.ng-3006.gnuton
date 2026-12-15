@@ -75,18 +75,22 @@ USB_START_ORDER="adguardhome usb-webdav syncthing vnstat tailscale netbird amnez
 USB_STOP_ORDER="amneziawg netbird tailscale vnstat syncthing usb-webdav adguardhome"
 
 json_esc() {
-	printf '%s' "${1:-}" | awk '
-	BEGIN { first = 1 }
+	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
+	BEGIN {
+		slash = sprintf("%c", 92)
+		quote = sprintf("%c", 34)
+		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		esc[slash] = slash slash; esc[quote] = slash quote
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"
+	}
 	{
-		if (!first) printf "\\n"
-		first = 0
-		s = $0
-		gsub(/\\/, "\\\\", s)
-		gsub(/"/, "\\\"", s)
-		gsub(/\r/, "\\r", s)
-		gsub(/\t/, "\\t", s)
-		gsub(/[\001-\010\013\014\016-\037]/, "", s)
-		printf "%s", s
+		if (NR > 1) printf "%sn", slash
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			printf "%s", ((c in esc) ? esc[c] : c)
+		}
 	}'
 }
 
@@ -957,6 +961,8 @@ cmd_status_json() {
 		elif ! model_supported "$_model"; then
 			_state=unsupported_arch
 			_err="unsupported model: $_model"
+		elif [ "$PKG_REQUIRES_USB" = true ] && [ "$_usb_mounted" = false ]; then
+			_state=missing_usb
 		elif [ "$_inst" = true ]; then
 			if _rpid=$(pkg_running_pid "$_id" 2>/dev/null); then
 				_pid=$_rpid
@@ -984,9 +990,7 @@ cmd_status_json() {
 			fi
 		else
 			_err=$(read_error_state "$_id")
-			if [ "$PKG_REQUIRES_USB" = true ] && [ "$_usb_mounted" = false ]; then
-				_state=missing_usb
-			elif ! deps_met; then
+			if ! deps_met; then
 				_state=missing_dependency
 			elif [ -n "$_err" ]; then
 				_state=error
@@ -1072,7 +1076,9 @@ validate_tar_paths() {
 validate_tar_gz() {
 	_archive="$1"
 	_tdir="$2"
-	tar -tzf "$_archive" > "$_tdir/tar.list" || fail "corrupt tar.gz archive"
+	# BusyBox may sanitize names in the listing and only warn on stderr.
+	tar -tzf "$_archive" > "$_tdir/tar.list" 2>"$_tdir/tar.check" || fail "corrupt tar.gz archive"
+	[ ! -s "$_tdir/tar.check" ] || fail "unsafe archive: tar listing reported a warning"
 	_reason=$(validate_tar_paths "$_tdir/tar.list") || fail "unsafe archive entry: $_reason"
 	tar -tvzf "$_archive" > "$_tdir/tar.vlist" || fail "unable to inspect tar.gz metadata"
 	_reason=$(awk '
@@ -1081,16 +1087,9 @@ validate_tar_gz() {
 			if (t == "b" || t == "c" || t == "p") {
 				print "disallowed special file type: " t; exit 1
 			}
-			if (t == "l" || t == "h") {
-				idx = index($0, " -> ")
-				if (idx == 0) idx = index($0, " link to ")
-				if (idx > 0) {
-					if (substr($0, idx, 4) == " -> ") tgt = substr($0, idx + 4)
-					else tgt = substr($0, idx + 9)
-					if (substr(tgt, 1, 1) == "/" || tgt == ".." || tgt ~ /^\.\.\// || tgt ~ /\/\.\.\// || tgt ~ /\/\.\.$/) {
-						print "unsafe link target: " tgt; exit 1
-					}
-				}
+			# Some tar builds normalize a link target when listing it.
+			if (t == "l" || t == "h" || index($0, " link to ") > 0) {
+				print "disallowed archive link"; exit 1
 			}
 		}
 	' "$_tdir/tar.vlist") || fail "unsafe archive metadata: $_reason"
@@ -1110,6 +1109,12 @@ validate_zip() {
 		}
 	' "$_tdir/zip.list" > "$_tdir/zip.names"
 	_reason=$(validate_tar_paths "$_tdir/zip.names") || fail "unsafe zip entry: $_reason"
+	# Full Info-ZIP exposes type bits; BusyBox -l does not. Keep the
+	# post-extraction check in the unactivated USB stage on both builds.
+	if command -v zipinfo >/dev/null 2>&1; then
+		zipinfo -l "$_archive" > "$_tdir/zip.vlist" || fail "unable to inspect zip metadata"
+		if grep -q '^l' "$_tdir/zip.vlist"; then fail "unsafe zip entry: disallowed archive link"; fi
+	fi
 }
 
 check_extracted_links() {
@@ -1166,7 +1171,7 @@ check_prereqs() {
 	fi
 }
 
-service_action_dispatch() {
+service_action_dispatch() (
 	_act="$1"
 	_id="$2"
 	_usb=$(detect_usb_root 2>/dev/null || true)
@@ -1181,7 +1186,11 @@ service_action_dispatch() {
 			;;
 		threat-guard)
 			_bin=$(helper_bin magmucot-threat) || fail "magmucot-threat not found"
-			"$_bin" "$_act"
+			if [ "$_act" = restart ]; then
+				"$_bin" stop && "$_bin" start
+			else
+				"$_bin" "$_act"
+			fi
 			;;
 		notify-hub)
 			if _bin=$(helper_bin magmucot-notify 2>/dev/null); then
@@ -1195,24 +1204,16 @@ service_action_dispatch() {
 			;;
 		syncthing)
 			if _bin=$(helper_bin magmucot-sync 2>/dev/null); then
-				"$_bin" "$_act" syncthing
+				case "$_act" in
+					start|stop) "$_bin" "syncthing-$_act" ;;
+					restart) "$_bin" syncthing-stop && "$_bin" syncthing-start ;;
+				esac
 			else
 				syncthing_direct "$_act" "$_usb"
 			fi
 			;;
-		rclone)
-			if _bin=$(helper_bin magmucot-sync 2>/dev/null); then
-				"$_bin" "$_act" rclone
-			else
-				fail "rclone is a CLI tool; configure sync tasks in Tools_USBWebDAV.asp"
-			fi
-			;;
-		librespeed)
-			if _bin=$(helper_bin magmucot-speedtest 2>/dev/null); then
-				"$_bin" "$_act"
-			else
-				fail "librespeed is an on-demand CLI tool; run from Tools_Speedtest.asp"
-			fi
+		rclone|librespeed)
+			fail "$_id is an on-demand tool, not a daemon"
 			;;
 		amneziawg)
 			[ -x "$AWG_ADDON" ] || fail "amneziawg add-on not installed"
@@ -1233,7 +1234,7 @@ service_action_dispatch() {
 			netbird_direct "$_act" "$_usb"
 			;;
 	esac
-}
+) 9>&-
 
 syncthing_direct() {
 	_act="$1"
@@ -1261,9 +1262,9 @@ syncthing_direct() {
 			if find_pid_file "$_pf" >/dev/null 2>&1; then return 0; fi
 			_lan=$(nvram_get lan_ipaddr)
 			[ -n "$_lan" ] || _lan=127.0.0.1
-			mkdir -p "$CFG_DIR/syncthing"
-			env -i PATH="$PATH" HOME="$CFG_DIR/syncthing" \
-				"$_bin" serve --home="$CFG_DIR/syncthing" \
+			mkdir -p "$_usb/magmucot/data/syncthing"
+			env -i PATH="$PATH" HOME="$_usb/magmucot/data/syncthing" \
+				"$_bin" serve --home="$_usb/magmucot/data/syncthing" \
 				--gui-address="$_lan:8384" --no-browser --no-upgrade \
 				9>&- </dev/null >>"$_lf" 2>&1 &
 			echo "$!" > "$_pf"
@@ -1463,7 +1464,9 @@ cmd_install() {
 		fi
 	fi
 	_tdir=
-	trap '[ -z "$_tdir" ] || rm -rf "$_tdir"; rm -f "$UPDATING_DIR/$_id"; [ -z "$_cleanup_upload" ] || rm -f "$_cleanup_upload"' EXIT
+	_stage=
+	_extract=
+	trap '[ -z "$_stage" ] || rm -rf "$_stage"; [ -z "$_extract" ] || rm -rf "$_extract"; [ -z "$_tdir" ] || rm -rf "$_tdir"; rm -f "$UPDATING_DIR/$_id"; [ -z "$_cleanup_upload" ] || rm -f "$_cleanup_upload"' EXIT
 
 	check_prereqs "$_id"
 	if [ -n "$USB_PATH" ]; then
@@ -1757,6 +1760,17 @@ start_autostart_set() {
 	fi
 }
 
+# Sync sources may live on a different volume from the service packages.
+# Let the sync helper match the canonical mount and verify its own workers.
+sync_unmount() {
+	[ -s "$RUN_DIR/rclone-active.src" ] || [ -s "$RUN_DIR/syncthing.home" ] || return 0
+	if _sync=$(helper_bin magmucot-sync); then
+		"$_sync" unmount "$1" 9>&- || append_log "WARN: sync unmount failed"
+	else
+		append_log "WARN: magmucot-sync unavailable during unmount"
+	fi
+}
+
 stop_usb_services() {
 	for _id in $USB_STOP_ORDER; do
 		if pkg_running_pid "$_id" >/dev/null 2>&1; then
@@ -1765,19 +1779,32 @@ stop_usb_services() {
 	done
 }
 
-prune_jobs() {
-	_keep="${1:-5}"
-	_old=$(ls -1t "$JOBS_DIR"/*.status 2>/dev/null | awk -v k="$_keep" 'NR>k' || true)
-	for _sf in $_old; do
-		_lf="${_sf%.status}.log"
-		rm -f "$_sf" "$_lf"
+# Hold the job lock only for status I/O, never across a helper invocation.
+# Reserve one slot for the new job. Do not lose running work to history rotation.
+reserve_job_slot() {
+	set -- "$JOBS_DIR"/*.status
+	while [ "$#" -ge 5 ]; do
+		_oldest=
+		for _record do
+			if grep -q '^state=running$' "$_record"; then
+				_worker=$(sed -n 's/^pid=//p' "$_record")
+				if [ "$_worker" != 0 ] && pid_alive "$_worker"; then continue; fi
+			fi
+			if [ -z "$_oldest" ] || [ "$_record" -ot "$_oldest" ]; then
+				_oldest=$_record
+			fi
+		done
+		[ -n "$_oldest" ] || fail "all five job slots are busy"
+		rm -f "$_oldest" "${_oldest%.status}.log"
+		set -- "$JOBS_DIR"/*.status
 	done
-	cap_all_run_logs
 }
 
 cmd_job_status() {
 	_jid="$1"
 	valid_job_id "$_jid" || fail "invalid job_id"
+	exec 8>"$JOBS_DIR/lock"
+	flock -s 8
 	_sf="$JOBS_DIR/${_jid}.status"
 	_lf="$JOBS_DIR/${_jid}.log"
 	[ -r "$_sf" ] || fail "job not found: $_jid"
@@ -1799,8 +1826,9 @@ cmd_job_status() {
 			pid=*) _pid=${_line#pid=} ;;
 		esac
 	done < "$_sf"
-	if [ "$_state" = "running" ] && ! pid_alive "$_pid"; then
+	if [ "$_state" = "running" ] && { [ "$_pid" = 0 ] || ! pid_alive "$_pid"; }; then
 		_state=error
+		_code=1
 	fi
 	_log=
 	if [ -r "$_lf" ]; then
@@ -1813,53 +1841,114 @@ cmd_job_status() {
 
 cmd_async() {
 	_act="${1:-}"
-	_id="${2:-}"
-	_arg="${3:-}"
 	case "$_act" in
-		install|install-local|update|rollback|remove|start|stop|restart|backup|restore) ;;
+		install|update|rollback|remove|start|stop|restart|backup|install-local|restore)
+			case "$_act" in
+				install-local|restore) [ "$#" -eq 3 ] && [ -n "$3" ] || fail "expected package and file" ;;
+				*) [ "$#" -eq 2 ] || fail "expected package" ;;
+			esac
+			_id=$2
+			require_pkg_id "$_id"
+			set -- "$SCRIPT_DIR/${0##*/}" "$@"
+			;;
+		threat-update)
+			[ "$#" -eq 1 ] || fail "threat-update takes no arguments"
+			_id=threat-guard
+			_bin=$(helper_bin magmucot-threat) || fail "magmucot-threat not found"
+			set -- "$_bin" update
+			;;
+		notify-test)
+			[ "$#" -eq 2 ] || fail "expected notification channel"
+			case "$2" in all|syslog|ntfy|gotify|webhook|smtp) ;; *) fail "invalid notification channel" ;; esac
+			_id=notify-hub
+			_bin=$(helper_bin magmucot-notify) || fail "magmucot-notify not found"
+			# Strict job form preserves structured output but fails on partial delivery.
+			set -- "$_bin" test-job "$2"
+			;;
+		rclone-run)
+			[ "$#" -eq 2 ] || fail "expected sync job ID"
+			case "$2" in ''|*[!A-Za-z0-9_-]*) fail "invalid sync job ID" ;; esac
+			[ "${#2}" -le 32 ] || fail "invalid sync job ID"
+			_id=rclone
+			_bin=$(helper_bin magmucot-sync) || fail "magmucot-sync not found"
+			set -- "$_bin" rclone-run "$2"
+			;;
+		iperf-client)
+			[ "$#" -eq 4 ] || fail "expected LAN address, port and duration"
+			case "$2" in ''|*[!0-9.]*) fail "invalid LAN target" ;; esac
+			printf '%s\n' "$2" | awk -F. '
+				NF != 4 { exit 1 }
+				{ for (i=1; i<=4; i++) if ($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i>255) exit 1 }
+				$1==10 || ($1==172 && $2>=16 && $2<=31) || ($1==192 && $2==168) { exit 0 }
+				{ exit 1 }' || fail "target must be RFC1918 private IPv4"
+			case "$3:$4" in *[!0-9:]*) fail "invalid port or duration" ;; esac
+			[ "${#3}" -le 5 ] && [ "$3" -ge 1024 ] && [ "$3" -le 65535 ] || fail "invalid port"
+			[ "${#4}" -le 2 ] && [ "$4" -ge 1 ] && [ "$4" -le 30 ] || fail "invalid duration"
+			_id=iperf3
+			_bin=$(helper_bin magmucot-speedtest) || fail "magmucot-speedtest not found"
+			set -- "$_bin" iperf-client "$2" "$3" "$4"
+			;;
 		*) fail "action not allowed for async: $_act" ;;
 	esac
-	require_pkg_id "$_id"
+
 	ensure_dirs
-	prune_jobs 4
+	cap_all_run_logs
+	exec 8>"$JOBS_DIR/lock"
+	flock -x 8
+	reserve_job_slot
 	_now=$(date +%s)
 	_jid="${_act}-${_id}-${_now}-$$"
 	_sf="$JOBS_DIR/${_jid}.status"
 	_lf="$JOBS_DIR/${_jid}.log"
 	: > "$_lf"
 	chmod 0600 "$_lf"
-	{
-		printf 'state=running\naction=%s\nid=%s\nexit_code=0\nstarted=%s\nfinished=0\npid=0\n' \
-			"$_act" "$_id" "$_now"
-	} > "$_sf"
-	chmod 0600 "$_sf"
 
-	# Detached worker; caller holds no lock.
+	# Reopen the lock in the child: even an instant helper must not publish
+	# its result before the parent has atomically published the real worker PID.
 	(
-		set +e
-		_self="$SCRIPT_DIR/$(basename "$0")"
-		if [ -n "$_arg" ]; then
-			"$_self" "$_act" "$_id" "$_arg" >> "$_lf" 2>&1
-		else
-			"$_self" "$_act" "$_id" >> "$_lf" 2>&1
-		fi
-		_rc=$?
+		exec 8>"$JOBS_DIR/lock"
+		flock -x 8
+		[ -s "$_sf" ] || exit 1
+		exec 8>&-
+		# Redact before writing even the temporary job log. A private status
+		# sidecar carries the actual helper result across the POSIX pipeline.
+		(
+			_rc=0
+			"$@" || _rc=$?
+			printf '%s\n' "$_rc" > "$_sf.exit.$$"
+		) 2>&1 | redact_secrets > "$_lf"
+		_rc=1
+		if [ -s "$_sf.exit.$$" ]; then read -r _rc < "$_sf.exit.$$"; fi
+		rm -f "$_sf.exit.$$"
 		_fin=$(date +%s)
 		if [ "$_rc" -eq 0 ]; then _st=ok; else _st=error; fi
-		if [ "$(wc -l < "$_lf" 2>/dev/null || echo 0)" -gt 200 ]; then
-			tail -n 200 "$_lf" > "$_lf.tmp.$$" && mv "$_lf.tmp.$$" "$_lf"
-		fi
-		{
-			printf 'state=%s\naction=%s\nid=%s\nexit_code=%s\nstarted=%s\nfinished=%s\npid=%s\n' \
-				"$_st" "$_act" "$_id" "$_rc" "$_now" "$_fin" "$$"
-		} > "$_sf.tmp.$$" && mv "$_sf.tmp.$$" "$_sf"
-	) 9>&- </dev/null >/dev/null 2>&1 &
+		cap_log_file "$_lf"
+		exec 8>"$JOBS_DIR/lock"
+		flock -x 8
+		printf 'state=%s\naction=%s\nid=%s\nexit_code=%s\nstarted=%s\nfinished=%s\npid=0\n' \
+			"$_st" "$_act" "$_id" "$_rc" "$_now" "$_fin" > "$_sf.tmp.$$"
+		mv "$_sf.tmp.$$" "$_sf"
+	) 8>&- 9>&- </dev/null >/dev/null 2>&1 &
 	_wpid=$!
-	{
-		printf 'state=running\naction=%s\nid=%s\nexit_code=0\nstarted=%s\nfinished=0\npid=%s\n' \
-			"$_act" "$_id" "$_now" "$_wpid"
-	} > "$_sf.tmp.$$" && mv "$_sf.tmp.$$" "$_sf"
-	printf '{"ok":true,"job_id":"%s"}\n' "$(json_esc "$_jid")"
+	printf 'state=running\naction=%s\nid=%s\nexit_code=0\nstarted=%s\nfinished=0\npid=%s\n' \
+		"$_act" "$_id" "$_now" "$_wpid" > "$_sf.tmp.$$"
+	mv "$_sf.tmp.$$" "$_sf"
+	exec 8>&-
+	printf '{"ok":true,"job_id":"%s"}\n' "$_jid"
+}
+
+# Some BusyBox builds only expose -n. Keep the same bounded wait there.
+lifecycle_lock() {
+	if flock --help 2>&1 | grep -q -- '-w'; then
+		flock -w 3 9 || fail "$cmd: package lock timeout"
+	else
+		_waited=0
+		until flock -n 9; do
+			[ "$_waited" -lt 3 ] || fail "$cmd: package lock timeout"
+			sleep 1
+			_waited=$((_waited + 1))
+		done
+	fi
 }
 
 cmd=${1:-status-json}
@@ -1885,8 +1974,7 @@ case "$cmd" in
 		exit 0
 		;;
 	async)
-		[ "$#" -ge 2 ] && [ "$#" -le 3 ] || fail "usage: magmucot-svc async <action> <id> [arg]"
-		cmd_async "$1" "$2" "${3:-}"
+		cmd_async "$@"
 		exit 0
 		;;
 esac
@@ -1951,12 +2039,14 @@ case "$cmd" in
 		cmd_restore "$1" "$2"
 		;;
 	boot)
-		flock -x 9
+		lifecycle_lock
 		cap_all_run_logs
 		start_autostart_set all
 		;;
 	shutdown)
-		flock -x 9
+		# Every accepted rclone source is under this USB mount root.
+		sync_unmount /tmp/mnt
+		lifecycle_lock
 		stop_usb_services
 		for _id in notify-hub threat-guard; do
 			if pkg_running_pid "$_id" >/dev/null 2>&1; then
@@ -1965,7 +2055,7 @@ case "$cmd" in
 		done
 		;;
 	mount)
-		flock -x 9
+		lifecycle_lock
 		[ "$#" -eq 1 ] || fail "usage: magmucot-svc mount <mountpoint>"
 		_mnt=$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")
 		_usb=$(detect_usb_root 2>/dev/null || true)
@@ -1974,9 +2064,10 @@ case "$cmd" in
 		fi
 		;;
 	unmount)
-		flock -x 9
-		[ "$#" -eq 1 ] || fail "usage: magmucot-svc unmount <mountpoint>"
+		[ "$#" -eq 1 ] && [ -n "$1" ] || fail "usage: magmucot-svc unmount <mountpoint>"
 		_mnt=$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")
+		sync_unmount "$_mnt"
+		lifecycle_lock
 		_usb=$(detect_usb_root 2>/dev/null || true)
 		if [ -z "$_usb" ] || [ "$_mnt" = "$_usb" ]; then
 			stop_usb_services

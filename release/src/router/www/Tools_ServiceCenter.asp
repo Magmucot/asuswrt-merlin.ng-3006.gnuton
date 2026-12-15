@@ -454,12 +454,15 @@ var scState = {
 	statusData: null,
 	statusInFlight: false,
 	statusTimer: null,
+	mutationPending: false,
 	jobId: '',
 	jobLabel: '',
 	jobInFlight: false,
+	jobBackoff: 0,
 	jobTimer: null,
 	activeLogId: '',
 	logInFlight: false,
+	backoff: 0,
 	destroyed: false
 };
 
@@ -509,8 +512,9 @@ function hideBanner() {
 
 function renderRamWarning(d) {
 	var warnEl = $('#sc_ram_warn');
-	var memAvail = Number(d && d.mem_avail_kb);
-	var lowRam = (d && d.mem_avail_kb !== undefined && d.mem_avail_kb !== null && isFinite(memAvail) && memAvail < 153600);
+	var sys = d.system || d;
+	var memAvail = Number(sys.mem_avail_kb);
+	var lowRam = (sys.mem_avail_kb !== undefined && sys.mem_avail_kb !== null && isFinite(memAvail) && memAvail < 153600);
 	var heavyIds = { adguardhome: true, syncthing: true, tailscale: true, netbird: true };
 	var heavyInstalled = [];
 	var heavyRunning = [];
@@ -520,7 +524,7 @@ function renderRamWarning(d) {
 			var id = String((p && p.id) || '');
 			if (!heavyIds[id]) continue;
 			var st = getPkgStateKey(p);
-			var isInst = (st === 'installed' || st === 'running' || st === 'stopped' || st === 'update_available' || st === 'error' || st === 'updating') || Boolean(p.installed_version);
+			var isInst = p.installed === true;
 			var isRun = (st === 'running') || (p.pid !== undefined && Number(p.pid) > 0);
 			if (isRun) heavyRunning.push(p.name || id);
 			if (isInst) heavyInstalled.push(p.name || id);
@@ -619,6 +623,16 @@ function populateUploadSelect(pkgs) {
 	if (prev) sel.val(prev);
 }
 
+function packageBusy() {
+	return scState.mutationPending || !!scState.jobId;
+}
+
+function setMutationPending(pending) {
+	scState.mutationPending = pending;
+	$('#sc_upload_btn').prop('disabled', packageBusy());
+	if (!scState.destroyed) renderPackages();
+}
+
 function renderPackages() {
 	var d = scState.statusData;
 	if (!d || !Array.isArray(d.packages)) {
@@ -627,7 +641,7 @@ function renderPackages() {
 	}
 	var q = String($('#sc_search').val() || '').toLowerCase().trim();
 	var cat = String($('#sc_cat').val() || 'all');
-	var busyJob = Boolean(scState.jobId);
+	var busyJob = packageBusy();
 	var html = '';
 	var shown = 0;
 
@@ -643,13 +657,15 @@ function renderPackages() {
 
 		var st = getPkgStateKey(p);
 		var stLabel = tr(STATE_META[st].en, STATE_META[st].ru);
-		var isInstalled = (st === 'installed' || st === 'running' || st === 'stopped' || st === 'update_available' || st === 'error' || st === 'updating') || Boolean(p.installed_version);
+		var isInstalled = p.installed === true;
 		var isRunning = (st === 'running') || (p.pid !== undefined && Number(p.pid) > 0);
 		var isUpdating = (st === 'updating');
 		var blockedEnv = (st === 'missing_dependency' || st === 'missing_usb' || st === 'unsupported_arch');
 		var lock = busyJob || isUpdating;
 
-		var canInstall = (st === 'not_installed') && !lock;
+		var builtin = p.install_type === 'builtin';
+		var daemon = id !== 'rclone' && id !== 'librespeed' && id !== 'notify-hub';
+		var canInstall = !isInstalled && !blockedEnv && !lock;
 		var canUpdate = (st === 'update_available' || st === 'installed' || st === 'running' || st === 'stopped' || st === 'error') && !lock && !blockedEnv;
 		var canRollback = isInstalled && !lock;
 		var canRemove = isInstalled && !lock;
@@ -710,17 +726,21 @@ function renderPackages() {
 		if (!isInstalled) {
 			html += '<button type="button" class="mag-btn mag-btn-primary" data-act="pkg_install" data-id="' + escHtml(id) + '"' + (canInstall ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Install', 'Установить')) + '</button>';
 		} else {
-			if (st === 'update_available') {
-				html += '<button type="button" class="mag-btn mag-btn-primary" data-act="pkg_update" data-id="' + escHtml(id) + '"' + (canUpdate ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Update', 'Обновить')) + '</button>';
-			} else {
-				html += '<button type="button" class="mag-btn" data-act="pkg_update" data-id="' + escHtml(id) + '"' + (canUpdate ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Update', 'Обновить')) + '</button>';
+			if (!builtin) {
+				if (st === 'update_available') {
+					html += '<button type="button" class="mag-btn mag-btn-primary" data-act="pkg_update" data-id="' + escHtml(id) + '"' + (canUpdate ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Update', 'Обновить')) + '</button>';
+				} else {
+					html += '<button type="button" class="mag-btn" data-act="pkg_update" data-id="' + escHtml(id) + '"' + (canUpdate ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Update', 'Обновить')) + '</button>';
+				}
 			}
-			html += '<button type="button" class="mag-btn" data-act="pkg_start" data-id="' + escHtml(id) + '"' + (canStart ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Start', 'Запустить')) + '</button>';
-			html += '<button type="button" class="mag-btn" data-act="pkg_stop" data-id="' + escHtml(id) + '"' + (canStop ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Stop', 'Остановить')) + '</button>';
-			html += '<button type="button" class="mag-btn" data-act="pkg_restart" data-id="' + escHtml(id) + '"' + (canRestart ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Restart', 'Перезапуск')) + '</button>';
-			html += '<button type="button" class="mag-btn" data-act="pkg_rollback" data-id="' + escHtml(id) + '"' + (canRollback ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Rollback', 'Откат')) + '</button>';
+			if (daemon) {
+				html += '<button type="button" class="mag-btn" data-act="pkg_start" data-id="' + escHtml(id) + '"' + (canStart ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Start', 'Запустить')) + '</button>';
+				html += '<button type="button" class="mag-btn" data-act="pkg_stop" data-id="' + escHtml(id) + '"' + (canStop ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Stop', 'Остановить')) + '</button>';
+				html += '<button type="button" class="mag-btn" data-act="pkg_restart" data-id="' + escHtml(id) + '"' + (canRestart ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Restart', 'Перезапуск')) + '</button>';
+			}
+			if (!builtin) html += '<button type="button" class="mag-btn" data-act="pkg_rollback" data-id="' + escHtml(id) + '"' + (canRollback ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Rollback', 'Откат')) + '</button>';
 			html += '<button type="button" class="mag-btn" data-act="pkg_backup" data-id="' + escHtml(id) + '"' + (canBackup ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Backup', 'Бэкап')) + '</button>';
-			html += '<button type="button" class="mag-btn mag-btn-danger" data-act="pkg_remove" data-id="' + escHtml(id) + '"' + (canRemove ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Remove', 'Удалить')) + '</button>';
+			if (!builtin) html += '<button type="button" class="mag-btn mag-btn-danger" data-act="pkg_remove" data-id="' + escHtml(id) + '"' + (canRemove ? '' : ' disabled="disabled"') + '>' + escHtml(tr('Remove', 'Удалить')) + '</button>';
 		}
 		if (canLogs) {
 			html += '<button type="button" class="mag-btn" data-log-id="' + escHtml(id) + '">' + escHtml(tr('Logs', 'Логи')) + '</button>';
@@ -728,7 +748,7 @@ function renderPackages() {
 		if (uiHref && isInstalled) {
 			html += '<a class="mag-btn-link" href="' + escHtml(uiHref) + '">' + escHtml(tr('Open Settings', 'Настройки')) + '</a>';
 		}
-		if (isInstalled) {
+		if (isInstalled && daemon) {
 			html += '<label class="mag-toggle"><input type="checkbox" data-auto-id="' + escHtml(id) + '"' +
 				(p.autostart ? ' checked="checked"' : '') + (canAutostart ? '' : ' disabled="disabled"') + ' />' +
 				escHtml(tr('Autostart', 'Автозапуск')) + '</label>';
@@ -769,11 +789,13 @@ function fetchStatus() {
 		if (scState.destroyed) return;
 		if (!d || d.ok === false) {
 			showBanner('danger', (d && d.error) ? String(d.error) : tr('Failed to read service status.', 'Не удалось получить статус сервисов.'));
-			scheduleStatusPoll(15000);
+			scState.backoff = Math.min(60000, (scState.backoff || 4000) * 2);
+			scheduleStatusPoll(scState.backoff);
 			return;
 		}
+		scState.backoff = 0;
 		scState.statusData = d;
-		renderResources(d);
+		renderResources(d.system || d);
 		renderRamWarning(d);
 		populateUploadSelect(d.packages);
 		renderPackages();
@@ -781,7 +803,8 @@ function fetchStatus() {
 	}).fail(function () {
 		if (scState.destroyed) return;
 		showBanner('danger', tr('Cannot reach /magmucot_api.cgi. Retrying...', 'Нет ответа от /magmucot_api.cgi. Повтор...'));
-		scheduleStatusPoll(8000);
+		scState.backoff = Math.min(60000, (scState.backoff || 4000) * 2);
+		scheduleStatusPoll(scState.backoff);
 	}).always(function () {
 		scState.statusInFlight = false;
 	});
@@ -820,8 +843,8 @@ function startJobPolling(jobId, label) {
 	scState.jobId = String(jobId);
 	scState.jobLabel = label || jobId;
 	setJobBanner(true, scState.jobLabel + ' — ' + tr('in progress...', 'выполняется...'), 'info', null);
-	renderPackages();
-	scheduleJobPoll(1500);
+	scState.jobBackoff = 0;
+	scheduleJobPoll(3000);
 }
 
 function pollJobStatus() {
@@ -837,17 +860,21 @@ function pollJobStatus() {
 		timeout: 15000
 	}).done(function (d) {
 		if (scState.destroyed || scState.jobId !== jid) return;
-		var st = String((d && (d.state || d.status)) || '').toLowerCase();
+		scState.jobBackoff = 0;
+		var st = String((d && d.state) || '');
 		var msg = (d && (d.message || d.detail || d.error || d.step)) ? String(d.message || d.detail || d.error || d.step) : '';
 		var pct = (d && d.progress !== undefined) ? Number(d.progress) : null;
-		if (st === 'ok' || st === 'done' || st === 'completed' || st === 'success' || (d && d.ok === true && !st)) {
+		if (st === 'ok' && d.ok !== false) {
 			scState.jobId = '';
+			setMutationPending(false);
 			setJobBanner(true, scState.jobLabel + ': ' + (msg || tr('Completed successfully.', 'Выполнено успешно.')), 'ok', 100);
 			fetchStatus();
 			return;
 		}
-		if (st === 'error' || st === 'failed' || (d && d.ok === false)) {
+		if (st !== 'running' || d.ok === false) {
+			if (d && d.log) msg = String(d.log);
 			scState.jobId = '';
+			setMutationPending(false);
 			setJobBanner(true, scState.jobLabel + ': ' + (msg || tr('Operation failed.', 'Операция завершилась с ошибкой.')), 'danger', 100);
 			fetchStatus();
 			return;
@@ -856,16 +883,19 @@ function pollJobStatus() {
 		scheduleJobPoll(3000);
 	}).fail(function () {
 		if (scState.destroyed || scState.jobId !== jid) return;
-		scheduleJobPoll(4000);
+		scState.jobBackoff = Math.min(60000, (scState.jobBackoff || 2000) * 2);
+		scheduleJobPoll(scState.jobBackoff);
 	}).always(function () {
 		scState.jobInFlight = false;
 	});
 }
 
 function runPackageAction(action, id) {
+	if (scState.destroyed || packageBusy()) return;
 	if (action === 'pkg_remove') {
 		if (!window.confirm(tr('Remove package "', 'Удалить пакет "') + id + tr('"? Configuration backups are preserved where supported.', '"? Поддерживаемые резервные копии конфигурации сохраняются.'))) return;
 	}
+	setMutationPending(true);
 	hideBanner();
 	$.ajax({
 		url: '/magmucot_api.cgi',
@@ -874,19 +904,15 @@ function runPackageAction(action, id) {
 		data: { action: action, id: id },
 		timeout: 20000
 	}).done(function (d) {
-		if (scState.destroyed) return;
-		if (!d || d.ok === false) {
+		if (!d || d.ok === false || !d.job_id) {
 			showBanner('danger', (d && d.error) ? String(d.error) : tr('Action failed.', 'Действие не выполнено.'));
 			return;
 		}
-		if (d.job_id) {
-			startJobPolling(d.job_id, action.replace(/^pkg_/, '').toUpperCase() + ' ' + id);
-		} else {
-			showBanner('ok', tr('Action completed for ', 'Выполнено для ') + id);
-			fetchStatus();
-		}
+		startJobPolling(d.job_id, action.replace(/^pkg_/, '').toUpperCase() + ' ' + id);
 	}).fail(function () {
 		showBanner('danger', tr('Request failed. Check router connectivity.', 'Ошибка запроса. Проверьте связь с роутером.'));
+	}).always(function () {
+		setMutationPending(false);
 	});
 }
 
@@ -927,30 +953,24 @@ function closeLogs() {
 function fetchLogs() {
 	if (!scState.activeLogId || scState.logInFlight) return;
 	scState.logInFlight = true;
+	var id = scState.activeLogId;
 	var lines = $('#sc_log_lines').val() || '100';
 	$.ajax({
 		url: '/magmucot_api.cgi',
 		method: 'GET',
-		data: { action: 'pkg_logs', id: scState.activeLogId, lines: lines },
-		dataType: 'json',
+		data: { action: 'pkg_logs', id: id, lines: lines },
+		dataType: 'text',
 		cache: false,
 		timeout: 15000
-	}).done(function (d) {
-		if (!d || d.ok === false) {
-			$('#sc_log_pre').text((d && d.error) ? String(d.error) : tr('Failed to load logs.', 'Не удалось загрузить логи.'));
-			return;
-		}
-		var out = '';
-		if (Array.isArray(d.lines)) out = d.lines.join('\n');
-		else if (typeof d.logs === 'string') out = d.logs;
-		else if (typeof d.output === 'string') out = d.output;
-		else if (typeof d.text === 'string') out = d.text;
-		else out = JSON.stringify(d, null, 2);
+	}).done(function (out) {
+		if (scState.activeLogId !== id) return;
 		$('#sc_log_pre').text(out || tr('(empty)', '(пусто)'));
 	}).fail(function () {
+		if (scState.activeLogId !== id) return;
 		$('#sc_log_pre').text(tr('Request failed while loading logs.', 'Ошибка запроса при загрузке логов.'));
 	}).always(function () {
 		scState.logInFlight = false;
+		if (!scState.destroyed && scState.activeLogId !== id) fetchLogs();
 	});
 }
 
@@ -960,11 +980,11 @@ function isAllowedArchiveName(name) {
 }
 
 function handleOfflineUpload() {
+	if (scState.destroyed || packageBusy()) return;
 	var pkgId = String($('#sc_upload_pkg').val() || '');
 	var fileInput = document.getElementById('sc_upload_file');
 	var file = fileInput && fileInput.files && fileInput.files[0];
 	var statusEl = $('#sc_upload_status');
-	var btn = $('#sc_upload_btn');
 
 	if (!pkgId) {
 		statusEl.text(tr('Select a target package.', 'Выберите целевой пакет.'));
@@ -985,13 +1005,15 @@ function handleOfflineUpload() {
 
 	var fd = new FormData();
 	fd.append('file', file, file.name);
-	btn.prop('disabled', true);
+	setMutationPending(true);
 	statusEl.text(tr('Uploading archive...', 'Загрузка архива...'));
 
-	fetch('/magmucot_upload.cgi', {
-		method: 'POST',
-		body: fd,
-		credentials: 'same-origin'
+	Promise.resolve().then(function () {
+		return fetch('/magmucot_upload.cgi', {
+			method: 'POST',
+			body: fd,
+			credentials: 'same-origin'
+		});
 	}).then(function (resp) {
 		return resp.json();
 	}).then(function (up) {
@@ -1011,20 +1033,16 @@ function handleOfflineUpload() {
 			});
 		});
 	}).then(function (inst) {
-		if (!inst || inst.ok === false) {
+		if (!inst || inst.ok === false || !inst.job_id) {
 			throw new Error((inst && inst.error) ? String(inst.error) : tr('Installation failed.', 'Ошибка установки.'));
 		}
 		fileInput.value = '';
 		statusEl.text(tr('Installation started.', 'Установка запущена.'));
-		if (inst.job_id) {
-			startJobPolling(inst.job_id, 'INSTALL-LOCAL ' + pkgId);
-		} else {
-			fetchStatus();
-		}
+		startJobPolling(inst.job_id, 'INSTALL-LOCAL ' + pkgId);
 	}).catch(function (err) {
 		statusEl.text(String(err && err.message ? err.message : err));
 	}).then(function () {
-		btn.prop('disabled', false);
+		setMutationPending(false);
 	});
 }
 
@@ -1040,7 +1058,7 @@ function onVisibilityChange() {
 		if (scState.jobTimer) { clearTimeout(scState.jobTimer); scState.jobTimer = null; }
 	} else if (!scState.destroyed) {
 		fetchStatus();
-		if (scState.jobId) pollJobStatus();
+		if (scState.jobId) scheduleJobPoll(3000);
 	}
 }
 
@@ -1069,7 +1087,11 @@ function bindEvents() {
 	});
 	document.addEventListener('visibilitychange', onVisibilityChange);
 	window.addEventListener('pagehide', cleanupTimers);
-	window.addEventListener('unload', cleanupTimers);
+	window.addEventListener('pageshow', function (event) {
+		if (!event.persisted) return;
+		scState.destroyed = false;
+		onVisibilityChange();
+	});
 }
 
 function initial() {

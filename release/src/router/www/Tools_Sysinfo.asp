@@ -152,11 +152,29 @@ var tempchartOffset = 0;
 var tempTimer = null;
 var sysinfoTimer = null;
 
-function destroySysinfoCharts(){
+var sysPageHidden = false;
+var sysPageReady = false;
+var tempBusy = false, sysinfoBusy = false;
+var bootTimer = null, bootEpoch = null;
+
+function clearSysinfoTimers(){
 	clearTimeout(tempTimer);
 	clearTimeout(sysinfoTimer);
-	tempTimer = null;
-	sysinfoTimer = null;
+	clearTimeout(bootTimer);
+	tempTimer = sysinfoTimer = bootTimer = null;
+}
+
+function resumeSysinfo(){
+	clearSysinfoTimers();
+	if (!sysPageReady || sysPageHidden || document.hidden) return;
+	showbootTime();
+	update_temperatures();
+	update_sysinfo();
+}
+
+function destroySysinfoCharts(){
+	sysPageHidden = true;
+	clearSysinfoTimers();
 	if (memchartPie != undefined) {
 		memchartPie.destroy();
 		memchartPie = undefined;
@@ -171,7 +189,13 @@ function destroySysinfoCharts(){
 	}
 }
 
+document.addEventListener("visibilitychange", resumeSysinfo);
 window.addEventListener("pagehide", destroySysinfoCharts);
+window.addEventListener("pageshow", function(event) {
+	if (!event.persisted) return;
+	sysPageHidden = false;
+	resumeSysinfo();
+});
 
 function draw_mem_charts(){
 /* Memory */
@@ -466,6 +490,7 @@ function draw_temps_charts(){
 
 
 function initial(){
+	sysPageReady = true;
 	show_menu();
 
 	document.getElementById("tempchartId").style.backgroundColor = canvasColor
@@ -520,17 +545,19 @@ function initial(){
 
 function update_temperatures(){
 	clearTimeout(tempTimer);
-	if (document.hidden) {
-		tempTimer = setTimeout(update_temperatures, 3000);
-		return;
-	}
+	if (document.hidden || sysPageHidden || tempBusy) return;
+	tempBusy = true;
 	$.ajax({
 		url: '/ajax_coretmp.asp',
 		dataType: 'script',
-		error: function(xhr){
-			tempTimer = setTimeout(update_temperatures, 3000);
+		timeout: 10000,
+		complete: function(){
+			tempBusy = false;
+			if (!document.hidden && !sysPageHidden)
+				tempTimer = setTimeout(update_temperatures, 3000);
 		},
 		success: function(response){
+			if (document.hidden || sysPageHidden) return;
 			if (based_modelid === 'GT-AXE16000' || based_modelid === 'GT-BE98') {
 				curr_coreTmp_24_raw = curr_coreTmp_wl3_raw;
 				curr_coreTmp_5_raw = curr_coreTmp_wl0_raw;
@@ -580,7 +607,6 @@ function update_temperatures(){
 			}
 			document.getElementById("temp_td").innerHTML = code;
 			draw_temps_charts();
-			tempTimer = setTimeout(update_temperatures, 3000);
 		}
 	});
 }
@@ -612,6 +638,9 @@ function hwaccel_state(){
 
 
 function showbootTime(){
+        if (bootEpoch === null) bootEpoch = Date.now() - Number(boottime) * 1000;
+        if (sysPageHidden || document.hidden) return;
+        boottime = Math.floor((Date.now() - bootEpoch) / 1000);
         Days = Math.floor(boottime / (60*60*24));        
         Hours = Math.floor((boottime / 3600) % 24);
         Minutes = Math.floor(boottime % 3600 / 60);
@@ -621,8 +650,7 @@ function showbootTime(){
         document.getElementById("boot_hours").innerHTML = Hours;
         document.getElementById("boot_minutes").innerHTML = Minutes;
         document.getElementById("boot_seconds").innerHTML = Seconds;
-        boottime += 1;
-        setTimeout("showbootTime()", 1000);
+        bootTimer = setTimeout(showbootTime, 1000);
 }
 
 
@@ -701,20 +729,21 @@ function show_memcpu(){
 
 function update_sysinfo(e){
 	clearTimeout(sysinfoTimer);
-	if (document.hidden) {
-		sysinfoTimer = setTimeout(update_sysinfo, 3000);
-		return;
-	}
+	if (document.hidden || sysPageHidden || sysinfoBusy) return;
+	sysinfoBusy = true;
 	$.ajax({
 		url: '/ajax_sysinfo.asp',
 		dataType: 'script',
-		error: function(xhr) {
-			sysinfoTimer = setTimeout(update_sysinfo, 3000);
+		timeout: 10000,
+		complete: function(){
+			sysinfoBusy = false;
+			if (!document.hidden && !sysPageHidden)
+				sysinfoTimer = setTimeout(update_sysinfo, 3000);
 		},
 		success: function(response){
+			if (document.hidden || sysPageHidden) return;
 			show_memcpu();
 			show_connstate();
-			sysinfoTimer = setTimeout(update_sysinfo, 3000);
 		}
 	});
 }
@@ -1058,7 +1087,7 @@ function show_aiboard_info() {
 					<tr><th id="mag_si_usb_th">USB Storage</th><td id="mag_si_usb">-</td></tr>
 					<tr><th id="mag_si_dns_th">DNS Stack</th><td id="mag_si_dns">-</td></tr>
 					<tr><th id="mag_si_vpn_th">VPN Interfaces</th><td id="mag_si_vpn">-</td></tr>
-					<tr><th id="mag_si_svc_th">Quick Links</th><td><a href="Tools_ServiceCenter.asp" style="text-decoration:underline;">Service Center</a> &nbsp;|&nbsp; <a href="Tools_TrafficStats.asp" style="text-decoration:underline;">Traffic Stats</a> &nbsp;|&nbsp; <a href="Tools_Speedtest.asp" style="text-decoration:underline;">Speedtest</a></td></tr>
+					<tr><th id="mag_si_svc_th">Quick Links</th><td><a id="mag_si_svc_link" href="Tools_ServiceCenter.asp" style="text-decoration:underline;">Service Center</a> &nbsp;|&nbsp; <a id="mag_si_traffic_link" href="Tools_TrafficStats.asp" style="text-decoration:underline;">Traffic Stats</a> &nbsp;|&nbsp; <a id="mag_si_speed_link" href="Tools_Speedtest.asp" style="text-decoration:underline;">Speedtest</a></td></tr>
 				</table>
 				</td>
 			</tr>
@@ -1088,47 +1117,58 @@ function show_aiboard_info() {
 		document.getElementById("mag_si_dns_th").textContent = "DNS-сервисы";
 		document.getElementById("mag_si_vpn_th").textContent = "VPN-интерфейсы";
 		document.getElementById("mag_si_svc_th").textContent = "Быстрые ссылки";
+		document.getElementById("mag_si_svc_link").textContent = "Центр сервисов";
+		document.getElementById("mag_si_traffic_link").textContent = "Статистика трафика";
+		document.getElementById("mag_si_speed_link").textContent = "Тест скорости";
 	}
-	var magTimer = null;
-	var magBusy = false;
+	var magTimer = null, magBusy = false, magGone = false, magDelay = 10000;
+	function onOff(value) {
+		return isRu ? (value ? "вкл." : "выкл.") : (value ? "on" : "off");
+	}
 	function pollMagSysinfo() {
-		if (document.hidden || magBusy) { magTimer = setTimeout(pollMagSysinfo, 10000); return; }
+		clearTimeout(magTimer);
+		if (document.hidden || magGone || magBusy) return;
 		magBusy = true;
+		var ok = false;
 		$.ajax({
 			url: "/magmucot_api.cgi?action=stats_sysinfo",
 			dataType: "json",
 			timeout: 4000,
 			success: function(d) {
-				if (!d) return;
-				if (d.usb && d.usb.length) {
-					var u = [];
-					for (var i = 0; i < d.usb.length; i++) {
-						u.push(d.usb[i].path + " (" + Math.round((d.usb[i].free_kb || 0) / 1024) + " / " + Math.round((d.usb[i].total_kb || 0) / 1024) + " MB free)");
-					}
-					document.getElementById("mag_si_usb").textContent = u.join("; ");
-				} else {
-					document.getElementById("mag_si_usb").textContent = isRu ? "Не подключен" : "Not mounted";
+				if (magGone || !d || d.ok === false) return;
+				ok = true;
+				var disks = Array.isArray(d.disks) ? d.disks : [];
+				var u = [];
+				for (var i = 0; i < disks.length; i++) {
+					var disk = disks[i];
+					if (!disk || String(disk.mount).indexOf("/tmp/mnt/") !== 0) continue;
+					u.push(disk.mount + " (" + Math.round(disk.avail_kb / 1024) + " / " +
+						Math.round(disk.total_kb / 1024) + (isRu ? " МБ свободно)" : " MB free)"));
 				}
-				if (d.dns) {
-					document.getElementById("mag_si_dns").textContent = "dnsmasq: " + (d.dns.dnsmasq ? "on" : "off") + " | stubby: " + (d.dns.stubby ? "on" : "off") + " | AdGuard Home: " + (d.dns.adguard ? "on" : "off");
-				}
-				if (d.vpn) {
-					document.getElementById("mag_si_vpn").textContent = d.vpn.length ? d.vpn.join(", ") : (isRu ? "Нет активных" : "None active");
-				}
+				document.getElementById("mag_si_usb").textContent = u.length ? u.join("; ") :
+					(isRu ? "Не подключён" : "Not mounted");
+				var services = d.services || {};
+				var dns = services.dns || {};
+				document.getElementById("mag_si_dns").textContent = "dnsmasq: " + onOff(dns.dnsmasq) +
+					" | stubby: " + onOff(dns.stubby) + " | AdGuard Home: " + onOff(dns.adguardhome);
+				var vpn = services.vpn_interfaces || [];
+				document.getElementById("mag_si_vpn").textContent = vpn.length ? vpn.join(", ") :
+					(isRu ? "Нет активных" : "None active");
 			},
 			complete: function() {
 				magBusy = false;
-				magTimer = setTimeout(pollMagSysinfo, 10000);
+				magDelay = ok ? 10000 : Math.min(60000, magDelay * 2);
+				if (!document.hidden && !magGone) magTimer = setTimeout(pollMagSysinfo, magDelay);
 			}
 		});
 	}
-	document.addEventListener("visibilitychange", function() {
-		if (!document.hidden && !magBusy) {
-			if (magTimer) clearTimeout(magTimer);
-			pollMagSysinfo();
-		}
+	document.addEventListener("visibilitychange", pollMagSysinfo);
+	window.addEventListener("pagehide", function() { magGone = true; clearTimeout(magTimer); });
+	window.addEventListener("pageshow", function(event) {
+		if (!event.persisted) return;
+		magGone = false;
+		pollMagSysinfo();
 	});
-	window.addEventListener("pagehide", function() { if (magTimer) clearTimeout(magTimer); });
 	pollMagSysinfo();
 })();
 </script>
