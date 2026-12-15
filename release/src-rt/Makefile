@@ -6559,6 +6559,20 @@ fi;
 		sed -i "/CONFIG_NF_CONNTRACK_EVENTS/d" $(1); \
 		echo "CONFIG_NF_CONNTRACK_EVENTS=y" >>$(1); \
 	fi; \
+	if [ "$(BUILD_NAME)" = "RT-BE58U" ]; then \
+		sed -i "/CONFIG_NET_SCH_CAKE/d" $(1); \
+		echo "CONFIG_NET_SCH_CAKE=y" >>$(1); \
+		sed -i "/CONFIG_NET_ACT_CONNMARK/d" $(1); \
+		echo "CONFIG_NET_ACT_CONNMARK=y" >>$(1); \
+		sed -i "/CONFIG_NET_EMATCH\>/d" $(1); \
+		echo "CONFIG_NET_EMATCH=y" >>$(1); \
+		sed -i "/CONFIG_NET_EMATCH_STACK/d" $(1); \
+		echo "CONFIG_NET_EMATCH_STACK=32" >>$(1); \
+		for m in CMP NBYTE U32 META TEXT IPSET IPT; do \
+			sed -i "/CONFIG_NET_EMATCH_$$m/d" $(1); \
+			echo "CONFIG_NET_EMATCH_$$m=m" >>$(1); \
+		done; \
+	fi; \
 	if [ "$(HNS)" = "y" ]; then \
 		sed -i "/CONFIG_NETFILTER_NETLINK_GLUE_CT/d" $(1); \
 		echo "CONFIG_NETFILTER_NETLINK_GLUE_CT=y" >>$(1); \
