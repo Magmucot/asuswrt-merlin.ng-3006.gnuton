@@ -1756,7 +1756,8 @@ function show_menu(){
 	}
 
 	// Do not render a pre-upgrade menu without the RT-BE58U service tabs.
-	var menuCacheTag = based_modelid == "RT-BE58U" ? ".rt-be58u-services-v1" : "";
+	var menuCacheTag = based_modelid == "RT-BE58U" ? ".rt-be58u-services-v2." +
+		(re_mode == "1" ? "node" : "local") + "." + sw_mode + (usb_support ? ".usb" : ".no-usb") : "";
 	var menuListKey = "menuList." + ui_lang + menuCacheTag;
 	var menuExcludeKey = "menuExclude" + menuCacheTag;
 	try{

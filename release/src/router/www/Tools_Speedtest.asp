@@ -293,6 +293,7 @@ var spState = {
 	pollTimer: null,
 	inFlight: false,
 	statusData: null,
+	serversPending: false,
 	clientPending: false,
 	jobId: '',
 	jobTimer: null,
@@ -304,8 +305,8 @@ var spState = {
 };
 
 function applyStaticI18n() {
-	document.title = tr('Speedtest', 'Тест скорости');
-	$('#mag_page_title').text(tr('Tools - Speedtest', 'Инструменты — Тест скорости'));
+	document.title = tr('Speedtest', 'Тест скорости') + ' · LibreSpeed CLI';
+	$('#mag_page_title').text(tr('Speedtest: LAN, LibreSpeed and iperf3', 'Тест скорости: LAN, LibreSpeed и iperf3'));
 	$('#mag_intro').text(tr(
 		'Test LAN speed to the router (built-in, no USB required), Internet speed from the router (LibreSpeed CLI), or LAN throughput via iperf3.',
 		'Измеряйте скорость между устройством и роутером (встроенный тест без USB), скорость интернета с роутера (LibreSpeed CLI) или пропускную способность LAN через iperf3.'
@@ -331,11 +332,15 @@ function applyStaticI18n() {
 		'Note: Router CPU limit applies — RT-BE58U has 3 user CPU cores available (CPU3 is dedicated to Archer packet acceleration). High-gigabit links may be CPU-bound.',
 		'Примечание: ограничение CPU роутера — на RT-BE58U для пользовательских задач доступны 3 ядра (CPU3 выделен под ускорение пакетов Archer). На гигабитных каналах скорость может упираться в CPU.'
 	));
-	$('#sp_wan_missing').html(
-		escHtml(tr('LibreSpeed CLI is not installed yet. Install it from ', 'LibreSpeed CLI ещё не установлен. Установите его в ')) +
-		'<a href="Tools_ServiceCenter.asp">' + escHtml(tr('Service Center', 'Центре сервисов')) + '</a>.'
-	);
+	$('#sp_wan_service').text(tr('Service Center', 'Центр сервисов'));
+	$('#sp_wan_status').text(tr('Checking LibreSpeed CLI…', 'Проверка LibreSpeed CLI…'));
+	$('#sp_wan_missing').text(tr(
+		'LibreSpeed CLI not found. Check the USB drive and package in Service Center.',
+		'LibreSpeed CLI не найден. Проверьте USB-накопитель и состояние пакета в Центре сервисов.'
+	));
 	$('#sp_lbl_server').text(tr('Server', 'Сервер'));
+	$('#sp_server_auto').text(tr('Auto / default server', 'Авто / сервер по умолчанию'));
+	$('#sp_load_servers').text(tr('Load server list', 'Загрузить список серверов'));
 	$('#sp_lbl_custom_url').text(tr('Custom Server URL', 'Свой URL сервера'));
 	$('#sp_custom_url').attr('placeholder', tr('Optional https://speed.example.com', 'Необязательно https://speed.example.com'));
 	$('#sp_lbl_duration').text(tr('Duration (5–30 s)', 'Длительность (5–30 с)'));
@@ -536,6 +541,12 @@ function cancelLanSpeedtest() {
 }
 
 function loadServers() {
+	// The CLI can contact an external service for its list. Only do this on request.
+	if (spState.destroyed || spState.serversPending || !spState.statusData || !spState.statusData.librespeed_installed) return;
+	spState.serversPending = true;
+	$('#sp_load_servers, #sp_wan_start').prop('disabled', true);
+	var note = $('#sp_server_note');
+	note.text(tr('Loading…', 'Загрузка…'));
 	$.ajax({
 		url: '/magmucot_api.cgi',
 		method: 'GET',
@@ -547,15 +558,23 @@ function loadServers() {
 		if (spState.destroyed) return;
 		var sel = $('#sp_server');
 		var list = Array.isArray(d) ? d : (d && Array.isArray(d.servers) ? d.servers : []);
-		var opts = '<option value="">' + escHtml(tr('Auto / default server', 'Авто / сервер по умолчанию')) + '</option>';
+		var selected = String(sel.val() || '');
+		var opts = '';
 		for (var i = 0; i < list.length; i++) {
 			var s = list[i];
 			if (!s || typeof s !== 'object') continue;
 			var sid = s.id !== undefined ? String(s.id) : '';
+			if (!/^\d+$/.test(sid)) continue;
 			var name = String(s.name || s.server || s.url || sid);
-			opts += '<option value="' + escHtml(sid) + '">' + escHtml(name) + (sid ? ' (#' + escHtml(sid) + ')' : '') + '</option>';
+			opts += '<option value="' + sid + '"' + (sid === selected ? ' selected' : '') + '>' + escHtml(name) + ' (#' + sid + ')</option>';
 		}
-		sel.html(opts);
+		if (opts) sel.html('<option value="">' + escHtml(tr('Auto / default server', 'Авто / сервер по умолчанию')) + '</option>' + opts);
+		note.text(opts ? '' : tr('No servers returned. Auto is available.', 'Список пуст. Доступен автоматический выбор.'));
+	}).fail(function () {
+		if (!spState.destroyed) note.text(tr('Could not load servers. Auto is available.', 'Список не загружен. Доступен автоматический выбор.'));
+	}).always(function () {
+		spState.serversPending = false;
+		if (!spState.destroyed && spState.statusData) renderStatus(spState.statusData);
 	});
 }
 
@@ -583,7 +602,7 @@ function renderHistory(hist) {
 
 function renderStatus(d) {
 	spState.statusData = d;
-	var libreInstalled = (d.librespeed_installed !== false);
+	var libreInstalled = d.librespeed_installed === true;
 	if (!libreInstalled) $('#sp_wan_missing').addClass('is-visible is-warn');
 	else $('#sp_wan_missing').removeClass('is-visible');
 
@@ -592,16 +611,18 @@ function renderStatus(d) {
 	var iperfSrv = Boolean(d.iperf_running);
 	var noIperf = d.iperf_installed === false;
 
-	$('#sp_wan_start').prop('disabled', !libreInstalled || busy);
+	$('#sp_wan_start, #sp_load_servers').prop('disabled', !libreInstalled || busy || spState.serversPending);
 	$('#sp_wan_cancel').prop('disabled', !running || d.mode !== 'internet');
 	$('#sp_isrv_start').prop('disabled', noIperf || iperfSrv);
 	$('#sp_isrv_stop').prop('disabled', !iperfSrv);
 	$('#sp_icli_start').prop('disabled', noIperf || busy);
 	$('#sp_icli_cancel').prop('disabled', !running || d.mode !== 'iperf-client');
 
-	$('#sp_wan_status').text(running
-		? tr('Running', 'Выполняется') + (d.mode ? ' (' + d.mode + ')' : '')
-		: (d.last_error ? tr('Error: ', 'Ошибка: ') + d.last_error : tr('Idle', 'Ожидание')));
+	var wanStatus = d.last_error ? tr('Error: ', 'Ошибка: ') + d.last_error : tr('Idle', 'Ожидание');
+	if (running) wanStatus = d.mode === 'iperf-client'
+		? tr('Busy: iperf3 test in progress.', 'Занято: выполняется тест iperf3.')
+		: tr('Running', 'Выполняется') + (d.mode ? ' (' + d.mode + ')' : '');
+	$('#sp_wan_status').text(libreInstalled ? wanStatus : '');
 	$('#sp_isrv_status').text(iperfSrv
 		? tr('Running on LAN port ', 'Работает на LAN-порту ') + String(d.iperf_port)
 		: (noIperf ? tr('iperf3 is not installed', 'iperf3 не установлен') : tr('Stopped', 'Остановлен')));
@@ -674,6 +695,15 @@ function schedulePoll(delayMs) {
 	}, delayMs);
 }
 
+function speedStatusUnavailable() {
+	spState.statusData = null;
+	$('#sp_wan_start, #sp_wan_cancel, #sp_load_servers').prop('disabled', true);
+	$('#sp_wan_missing').removeClass('is-visible');
+	$('#sp_wan_status').text(tr('Cannot check LibreSpeed CLI. Retrying…', 'Не удалось проверить LibreSpeed CLI. Повторяем…'));
+	spState.backoff = Math.min(60000, (spState.backoff || 3000) * 2);
+	schedulePoll(spState.backoff);
+}
+
 function fetchStatus() {
 	if (spState.destroyed || spState.inFlight || document.hidden) return;
 	spState.inFlight = true;
@@ -686,18 +716,15 @@ function fetchStatus() {
 		timeout: 15000
 	}).done(function (d) {
 		if (spState.destroyed) return;
-		if (!d || d.ok === false) {
-			spState.backoff = Math.min(60000, (spState.backoff || 3000) * 2);
-			schedulePoll(spState.backoff);
+		if (!d || d.ok === false || typeof d.librespeed_installed !== 'boolean' || typeof d.running !== 'boolean') {
+			speedStatusUnavailable();
 			return;
 		}
 		spState.backoff = 0;
 		var active = renderStatus(d);
 		schedulePoll(active ? 3000 : 12000);
 	}).fail(function () {
-		if (spState.destroyed) return;
-		spState.backoff = Math.min(60000, (spState.backoff || 3000) * 2);
-		schedulePoll(spState.backoff);
+		if (!spState.destroyed) speedStatusUnavailable();
 	}).always(function () {
 		spState.inFlight = false;
 	});
@@ -709,7 +736,7 @@ function postSpeedAction(data, okMsg) {
 		if (spState.clientPending || spState.jobId) return;
 		spState.clientPending = true;
 		spState.jobError = '';
-		$('#sp_icli_start, #sp_wan_start').prop('disabled', true);
+		$('#sp_icli_start, #sp_wan_start, #sp_load_servers').prop('disabled', true);
 	}
 	hideBanner();
 	$.ajax({
@@ -830,18 +857,23 @@ function onVisibilityChange() {
 	}
 }
 
+function selectSpeedTab(tab) {
+	$('.mag-tab[data-tab], .mag-tab-pane').removeClass('is-active');
+	$('#sp_tab_btn_' + tab + ', #sp_pane_' + tab).addClass('is-active');
+}
+
 function initial() {
+	if (based_modelid != 'RT-BE58U' || re_mode == '1') {
+		location.replace('/index.asp');
+		return;
+	}
 	show_menu();
 	applyStaticI18n();
-	$('.mag-tab[data-tab]').on('click', function () {
-		var t = this.getAttribute('data-tab');
-		$('.mag-tab[data-tab]').removeClass('is-active');
-		$(this).addClass('is-active');
-		$('.mag-tab-pane').removeClass('is-active');
-		$('#sp_pane_' + t).addClass('is-active');
-	});
+	$('.mag-tab[data-tab]').on('click', function () { selectSpeedTab(this.getAttribute('data-tab')); });
+	if (window.location.hash === '#librespeed') selectSpeedTab('wan');
 	$('#sp_lan_start').on('click', runLanSpeedtest);
 	$('#sp_lan_cancel').on('click', cancelLanSpeedtest);
+	$('#sp_load_servers').on('click', loadServers);
 	$('#sp_wan_start').on('click', startInternetTest);
 	$('#sp_wan_cancel').on('click', function () { postSpeedAction({ action: 'speed_cancel' }, tr('Cancellation requested.', 'Запрошена отмена.')); });
 	$('#sp_isrv_start').on('click', startIperfServer);
@@ -856,7 +888,6 @@ function initial() {
 		spState.destroyed = false;
 		onVisibilityChange();
 	});
-	loadServers();
 	fetchStatus();
 }
 </script>
@@ -926,7 +957,13 @@ function initial() {
                           <div class="mag-note" id="sp_wan_cpu_note"></div>
                           <div class="mag-field">
                             <label for="sp_server" id="sp_lbl_server">Server</label>
-                            <select id="sp_server"></select>
+                            <div>
+                              <select id="sp_server"><option id="sp_server_auto" value="">Auto / default server</option></select>
+                              <div class="mag-actions">
+                                <button type="button" class="mag-btn" id="sp_load_servers" disabled="disabled">Load server list</button>
+                                <span id="sp_server_note" class="mag-muted" role="status"></span>
+                              </div>
+                            </div>
                           </div>
                           <div class="mag-field">
                             <label for="sp_custom_url" id="sp_lbl_custom_url">Custom Server URL</label>
@@ -942,8 +979,9 @@ function initial() {
                           </div>
                           <div id="sp_wan_status" class="mag-muted" style="margin-top:6px;"></div>
                           <div class="mag-actions">
-                            <button type="button" class="mag-btn mag-btn-primary" id="sp_wan_start">Start Internet Test</button>
+                            <button type="button" class="mag-btn mag-btn-primary" id="sp_wan_start" disabled="disabled">Start Internet Test</button>
                             <button type="button" class="mag-btn mag-btn-danger" id="sp_wan_cancel" disabled="disabled">Cancel</button>
+                            <a id="sp_wan_service" href="Tools_ServiceCenter.asp#librespeed">Service Center</a>
                           </div>
                         </div>
                       </div>

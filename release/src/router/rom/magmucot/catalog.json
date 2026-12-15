@@ -47,7 +47,7 @@
       "entware_pkg": "amneziawg",
       "requires_usb": true,
       "ram_estimate_mb": 18,
-      "ui_page": ""
+      "ui_page": "Tools_AmneziaWG.asp"
     },
     {
       "id": "librespeed",
@@ -116,7 +116,7 @@
       "entware_pkg": "",
       "requires_usb": true,
       "ram_estimate_mb": 42,
-      "ui_page": "Tools_USBWebDAV.asp"
+      "ui_page": "Tools_Syncthing.asp"
     },
     {
       "id": "rclone",
@@ -139,7 +139,7 @@
       "entware_pkg": "",
       "requires_usb": true,
       "ram_estimate_mb": 24,
-      "ui_page": "Tools_USBWebDAV.asp"
+      "ui_page": "Tools_Rclone.asp"
     },
     {
       "id": "tailscale",
@@ -162,7 +162,7 @@
       "entware_pkg": "tailscale",
       "requires_usb": true,
       "ram_estimate_mb": 40,
-      "ui_page": ""
+      "ui_page": "Tools_Tailscale.asp"
     },
     {
       "id": "netbird",
@@ -185,7 +185,7 @@
       "entware_pkg": "",
       "requires_usb": true,
       "ram_estimate_mb": 35,
-      "ui_page": ""
+      "ui_page": "Tools_NetBird.asp"
     },
     {
       "id": "usb-webdav",

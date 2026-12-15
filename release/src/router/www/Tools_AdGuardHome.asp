@@ -434,7 +434,7 @@ function renderStatus(d) {
 	if (!installed) {
 		$('#ag_not_installed').addClass('is-visible is-warn').html(
 			escHtml(tr('AdGuard Home is not installed yet. Install it from ', 'AdGuard Home ещё не установлен. Установите его в ')) +
-			'<a href="Tools_ServiceCenter.asp">' + escHtml(tr('Service Center', 'Центре сервисов')) + '</a>.'
+			'<a href="Tools_ServiceCenter.asp#adguardhome">' + escHtml(tr('Service Center', 'Центре сервисов')) + '</a>.'
 		);
 	} else {
 		$('#ag_not_installed').removeClass('is-visible');
@@ -566,7 +566,10 @@ function pollStatusAndStats() {
 	agState.statusRequest = $.ajax({ url: '/magmucot_api.cgi', type: 'GET', data: { action: 'adguard_status' }, dataType: 'json', cache: false, timeout: 15000 })
 		.done(function (d) {
 			if (agState.destroyed) return;
-			if (!d || d.ok !== true) { statusFailed(d && d.error); return; }
+			if (!d || d.ok !== true || typeof d.installed !== 'boolean' || typeof d.running !== 'boolean') {
+				statusFailed(d && d.error);
+				return;
+			}
 			agState.backoffMs = 0;
 			renderStatus(d);
 			if (!agState.running) {
@@ -574,7 +577,7 @@ function pollStatusAndStats() {
 				renderStats(null);
 			} else if (!document.hidden && !agState.statsRequest) {
 				agState.statsRequest = $.ajax({ url: '/magmucot_api.cgi', type: 'GET', data: { action: 'adguard_stats' }, dataType: 'json', cache: false, timeout: 15000 })
-					.done(function (data) { if (!agState.destroyed) renderStats(data); })
+					.done(function (data) { if (!agState.destroyed && agState.running) renderStats(data); })
 					.fail(function () { if (!agState.destroyed) renderStats(null); })
 					.always(function () { agState.statsRequest = null; });
 			}
@@ -588,11 +591,19 @@ function pollStatusAndStats() {
 
 function statusFailed(error) {
 	agState.backoffMs = Math.min(60000, (agState.backoffMs || 10000) * 2);
-	showBanner('danger', error || tr('Status unavailable. Retrying…', 'Не удалось получить статус. Повтор…'));
+	agState.installed = agState.running = false;
+	if (agState.statsRequest) agState.statsRequest.abort();
+	renderStats(null);
+	$('#ag_badge').removeClass('mag-b-ok mag-b-warn mag-b-danger').addClass('mag-b-muted').text(tr('Unknown', 'Неизвестно'));
+	$('#ag_link_webui').hide().attr('href', '#').text('');
+	$('#ag_meta').empty();
+	$('#ag_not_installed').removeClass('is-visible');
+	$('#ag_failover').addClass('is-visible is-danger').text(error || tr('Status unavailable. Retrying…', 'Не удалось получить статус. Повтор…'));
+	updateButtons();
 }
 
 function postAction(action, extraData, okMsg) {
-	if (agState.busy) return;
+	if (agState.busy || !agState.installed) return;
 	var data = { action: action };
 	if (extraData) {
 		Object.keys(extraData).forEach(function (k) { data[k] = extraData[k]; });
@@ -641,6 +652,10 @@ function onVisibilityChange() {
 }
 
 function initial() {
+	if (based_modelid != 'RT-BE58U' || re_mode == '1') {
+		location.replace('/index.asp');
+		return;
+	}
 	show_menu();
 	applyStaticI18n();
 	updateButtons();
@@ -707,7 +722,7 @@ function initial() {
                     <div class="mag-page">
                       <p class="mag-intro" id="mag_intro"></p>
                       <div class="mag-quick-links">
-                        <a id="ag_link_sc" class="mag-btn-link" href="Tools_ServiceCenter.asp">Service Center</a>
+                        <a id="ag_link_sc" class="mag-btn-link" href="Tools_ServiceCenter.asp#adguardhome">Service Center</a>
                         <a id="ag_link_dd" class="mag-btn-link" href="DNSDirector.asp">DNS Director</a>
                         <a id="ag_link_webui" class="mag-btn-link" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">WebUI</a>
                       </div>
