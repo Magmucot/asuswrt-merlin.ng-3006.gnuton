@@ -49,40 +49,38 @@ fail() {
 }
 
 json_esc() {
-	printf '%s' "${1:-}" | awk '
+	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
 	BEGIN {
-		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
-		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
-		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+		slash = sprintf("%c", 92)
+		quote = sprintf("%c", 34)
+		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		esc[slash] = slash slash; esc[quote] = slash quote
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"
 	}
 	{
-		if (NR > 1) printf "\\n"
-		line = $0
-		gsub(/\\/, "\\\\", line)
-		gsub(/"/, "\\\"", line)
-		if (line ~ /[\001-\037]/) {
-			out = ""
-			len = length(line)
-			for (i = 1; i <= len; i++) {
-				c = substr(line, i, 1)
-				if (c in ctrl) out = out ctrl[c]
-				else out = out c
-			}
-			line = out
+		if (NR > 1) printf "%sn", slash
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			printf "%s", ((c in esc) ? esc[c] : c)
 		}
-		printf "%s", line
 	}'
 }
 
 curl_esc() {
-	printf '%s' "${1:-}" | awk '
+	# Escape quoted curl config values literally on both BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
+	BEGIN { slash = sprintf("%c",92); quote = sprintf("%c",34) }
 	{
 		if (NR > 1) printf " "
-		line = $0
-		gsub(/[\001-\037]/, " ", line)
-		gsub(/\\/, "\\\\", line)
-		gsub(/"/, "\\\"", line)
-		printf "%s", line
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			if (c ~ /[\001-\037\177]/) c = " "
+			if (c == slash || c == quote) printf "%s", slash
+			printf "%s", c
+		}
 	}'
 }
 
@@ -216,11 +214,13 @@ redact() {
 log_msg() {
 	lm_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
 	lm_clean=$(redact "${1:-}")
-	printf '%s %s\n' "$lm_ts" "$lm_clean" >> "$LOG"
-	if [ -f "$LOG" ]; then
-		tail -n "$MAX_LOG_LINES" "$LOG" > "$LOG.tmp.$$" 2>/dev/null || true
-		mv -f "$LOG.tmp.$$" "$LOG" 2>/dev/null || true
-	fi
+	# Concurrent senders must not trim away each other's entries.
+	(
+		flock -x 7 || exit 1
+		printf '%s %s\n' "$lm_ts" "$lm_clean" >> "$LOG"
+		tail -n "$MAX_LOG_LINES" "$LOG" > "$LOG.tmp.$$" &&
+			mv -f "$LOG.tmp.$$" "$LOG"
+	) 7>"$RUN_DIR/notify-log.lock"
 }
 
 load_conf() {
@@ -337,10 +337,8 @@ sanitize_message() {
 send_syslog() {
 	s_ev=$1
 	s_msg=$2
-	if command -v logger >/dev/null 2>&1; then
-		logger -t magmucot -- "$s_ev: $s_msg" 2>/dev/null || return 1
-	fi
-	return 0
+	command -v logger >/dev/null 2>&1 || return 1
+	logger -t magmucot -- "$s_ev: $s_msg" 2>/dev/null
 }
 
 send_ntfy() {
@@ -584,7 +582,8 @@ cmd_event() {
 		return 0
 	fi
 	now=$(date +%s 2>/dev/null || printf '0')
-	last_file="$RUN_DIR/notify-last-$ev"
+	# Failed attempts still cool down, but must not be reported as deliveries.
+	last_file="$RUN_DIR/notify-attempt-$ev"
 	if [ "$cooldown_sec" -gt 0 ] && [ -s "$last_file" ]; then
 		read -r last_ts < "$last_file" || last_ts=0
 		if is_uint "$last_ts"; then
@@ -599,10 +598,17 @@ cmd_event() {
 	fi
 	printf '%s\n' "$now" > "$last_file.tmp.$$"
 	mv -f "$last_file.tmp.$$" "$last_file"
+	# The cooldown was reserved atomically. Slow transports must not hold
+	# the configuration lock (or hand it to curl) while httpd polls.
+	exec 9>&-
 	res=$(dispatch_channels "all" "$ev" "$msg")
 	IFS='|' read -r r_sent r_errs <<EOF
 $res
 EOF
+	if [ "$r_sent" -gt 0 ]; then
+		printf '%s\n' "$(date +%s)" > "$RUN_DIR/notify-last-$ev.tmp.$$"
+		mv -f "$RUN_DIR/notify-last-$ev.tmp.$$" "$RUN_DIR/notify-last-$ev"
+	fi
 	printf '{"sent":%s,"suppressed":false,"errors":[%s]}\n' "${r_sent:-0}" "${r_errs:-}"
 }
 
@@ -612,14 +618,20 @@ cmd_test() {
 		all|syslog|ntfy|gotify|webhook|smtp) ;;
 		*) fail "invalid channel: $ch" ;;
 	esac
-	if [ "$ch" = "all" ] && [ "$enabled" != "1" ]; then
-		fail "notifications are disabled (set enabled=1 first)"
+	if [ "$enabled" != "1" ]; then
+		printf '{"sent":0,"channel":"%s","errors":["disabled"]}\n' "$ch"
+		[ "$action" = test ] && return 0
+		return 1
 	fi
+	exec 9>&-
 	res=$(dispatch_channels "$ch" "test" "Magmucot notification test")
 	IFS='|' read -r r_sent r_errs <<EOF
 $res
 EOF
 	printf '{"sent":%s,"channel":"%s","errors":[%s]}\n' "${r_sent:-0}" "$ch" "${r_errs:-}"
+	# The legacy CGI forwards the structured result only on exit 0.
+	[ "$action" = test ] && return 0
+	[ "${r_sent:-0}" -gt 0 ] && [ -z "${r_errs:-}" ]
 }
 
 cmd_logs() {
@@ -635,11 +647,13 @@ load_conf
 
 action=${1:-}
 case "$action" in
+	# Event-driven, no daemon: lifecycle calls must not opt in or reset preferences.
+	start|stop|restart) printf '{"ok":true,"enabled":%s}\n' "$(bool_json "$enabled")" ;;
 	status-json) cmd_status_json ;;
 	get-config) cmd_get_config ;;
 	set-config) cmd_set_config ;;
 	event) shift; cmd_event "$@" ;;
-	test) shift; cmd_test "$@" ;;
+	test|test-job) shift; cmd_test "$@" ;;
 	logs) cmd_logs ;;
-	*) fail "usage: status-json | get-config | set-config | event <event_type> [message] | test [channel] | logs" ;;
+	*) fail "usage: start | stop | restart | status-json | get-config | set-config | event <event_type> [message] | test [channel] | test-job [channel] | logs" ;;
 esac

@@ -15,28 +15,22 @@ fail() {
 }
 
 json_esc() {
-	printf '%s' "${1:-}" | awk '
+	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
 	BEGIN {
-		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
-		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
-		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+		slash = sprintf("%c", 92)
+		quote = sprintf("%c", 34)
+		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		esc[slash] = slash slash; esc[quote] = slash quote
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"
 	}
 	{
-		if (NR > 1) printf "\\n"
-		line = $0
-		gsub(/\\/, "\\\\", line)
-		gsub(/"/, "\\\"", line)
-		if (line ~ /[\001-\037]/) {
-			out = ""
-			len = length(line)
-			for (i = 1; i <= len; i++) {
-				c = substr(line, i, 1)
-				if (c in ctrl) out = out ctrl[c]
-				else out = out c
-			}
-			line = out
+		if (NR > 1) printf "%sn", slash
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			printf "%s", ((c in esc) ? esc[c] : c)
 		}
-		printf "%s", line
 	}'
 }
 

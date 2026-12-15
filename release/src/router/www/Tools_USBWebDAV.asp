@@ -312,12 +312,14 @@ var mgState = {
 	volumes: [],
 	webdavPort: 9443,
 	webdavUrl: '',
+	canStartWebdav: false,
 	syncPort: 8384,
 	syncUrl: '',
 	oneTimePass: '',
 	inFlight: {},
 	xhrs: {},
-	timers: [],
+	runJob: null,
+	runTimer: null,
 	pollTimer: null,
 	backoffMs: 0,
 	destroyed: false
@@ -436,6 +438,9 @@ function apiPost(key, params, cb) {
 
 function switchTab(tab) {
 	mgState.activeTab = tab;
+	clearTimeout(mgState.pollTimer);
+	mgState.backoffMs = 0;
+	scheduleRunPoll();
 	var tabs = document.querySelectorAll('.mg-tab');
 	for (var i = 0; i < tabs.length; i++) {
 		var t = tabs[i].getAttribute('data-tab');
@@ -481,14 +486,27 @@ function setWebdavStatusBadge(elId, isOn, onText, offText) {
 	$('#' + elId).html('<span class="' + cls + '">' + escHtml(isOn ? onText : offText) + '</span>');
 }
 
-function loadWebdavStatus() {
+function allowWebdavStart(allowed) {
+	mgState.canStartWebdav = allowed;
+	$('#wd_start_btn').prop('disabled', !allowed);
+}
+
+function loadWebdavStatus(startMessage) {
 	apiGet('wd_status', { action: 'webdav_status' }, function(err, data, raw) {
+		var known = !err && data && data.ok !== false &&
+			typeof data.enabled === 'boolean' && typeof data.running === 'boolean';
+		allowWebdavStart(Boolean(known && data.enabled && !data.running && !mgState.inFlight.wd_action));
+		if (startMessage) {
+			if (known && data.enabled && data.running) showMsg('wd_msg', 'ok', startMessage);
+			else showMsg('wd_msg', 'err', tr('Could not confirm WebDAV startup. Check the share and logs.', 'Запуск WebDAV не подтверждён. Проверьте общую папку и журнал.'));
+		}
+		if (mgState.activeTab !== 'webdav') return;
+		mgState.backoffMs = (err || !data || data.ok === false) ? Math.min(Math.max(mgState.backoffMs * 2, 10000), 60000) : 0;
+		schedulePoll();
 		if (err) {
-			mgState.backoffMs = Math.min(Math.max(mgState.backoffMs * 2, 4000), 30000);
 			showMsg('wd_msg', 'err', tr('Failed to read WebDAV status: ', 'Не удалось получить статус WebDAV: ') + err);
 			return;
 		}
-		mgState.backoffMs = 0;
 		if (!data) {
 			var lines = String(raw || '').trim().split(/\r?\n/);
 			var runLine = lines[0] || '';
@@ -505,7 +523,7 @@ function loadWebdavStatus() {
 			return;
 		}
 		var isRunning = Boolean(data.running);
-		var isEnabled = Boolean(data.enabled || (data.share && String(data.share).length > 0));
+		var isEnabled = data.enabled === undefined ? Boolean(data.share) : data.enabled === true;
 		var port = parseInt(data.port, 10);
 		if (!isNaN(port) && port >= 1024 && port <= 65535) {
 			mgState.webdavPort = port;
@@ -514,7 +532,7 @@ function loadWebdavStatus() {
 			}
 		}
 		var lanIp = data.lan_ip || LAN_IP || '';
-		var url = safeHttpUrl(data.url || (lanIp ? ('https://' + lanIp + ':' + mgState.webdavPort + '/') : ''));
+		var url = isEnabled ? safeHttpUrl(data.url || (lanIp ? ('https://' + lanIp + ':' + mgState.webdavPort + '/') : '')) : '';
 		mgState.webdavUrl = url;
 
 		setWebdavStatusBadge('wd_running', isRunning, tr('Running', 'Запущен'), tr('Stopped', 'Остановлен'));
@@ -534,7 +552,7 @@ function loadWebdavStatus() {
 				$('#wd_mode_select').val(data.mode);
 			}
 		}
-		if (data.cert) renderCertInfo(data.cert);
+		renderCertInfo(data.cert || { fingerprint: data.cert_fingerprint, expires: data.cert_expires });
 		if (Array.isArray(data.users)) renderWebdavUsers(data.users);
 	});
 }
@@ -564,7 +582,7 @@ function loadWebdavCert() {
 function loadWebdavVolumes() {
 	apiGet('wd_vols', { action: 'webdav_volumes' }, function(err, data) {
 		if (err || !data || data.ok === false) return;
-		var list = data.volumes || data.mounts || [];
+		var list = Array.isArray(data) ? data : (data.volumes || data.mounts || []);
 		if (!Array.isArray(list)) list = [];
 		mgState.volumes = list;
 		var sel = $('#wd_volume');
@@ -579,7 +597,7 @@ function loadWebdavVolumes() {
 				path = v;
 				label = v;
 			} else if (v && typeof v === 'object') {
-				path = v.path || v.mount || (v.name ? ('/tmp/mnt/' + v.name) : '');
+				path = v.volume || v.path || v.mount || (v.name ? ('/tmp/mnt/' + v.name) : '');
 				label = v.name ? (v.name + ' (' + path + ')') : path;
 				if (v.free) label += ' — ' + v.free;
 				if (Array.isArray(v.folders)) {
@@ -647,7 +665,8 @@ function renderWebdavUsers(users) {
 		html += '<tr>' +
 			'<td class="mg-mono">' + escHtml(name) + '</td>' +
 			'<td>' + escHtml(mode === 'rw' ? tr('Read/Write (rw)', 'Чтение/запись (rw)') : tr('Read-only (ro)', 'Только чтение (ro)')) + '</td>' +
-			'<td><button type="button" class="mg-btn mg-btn-sm mg-btn-danger wd-del-user" data-user="' + escHtml(name) + '">' + escHtml(tr('Delete', 'Удалить')) + '</button></td>' +
+			'<td>' + (name === 'dav' ? escHtml(tr('Primary user', 'Основной пользователь')) :
+				'<button type="button" class="mg-btn mg-btn-sm mg-btn-danger wd-del-user" data-user="' + escHtml(name) + '">' + escHtml(tr('Delete', 'Удалить')) + '</button>') + '</td>' +
 			'</tr>';
 	}
 	tbody.html(html || '<tr><td colspan="3" class="mg-muted">' + escHtml(tr('No users configured.', 'Пользователи не настроены.')) + '</td></tr>');
@@ -707,6 +726,12 @@ function onWebdavEnable() {
 }
 
 function onWebdavSimpleAction(action, okMsg) {
+	if (mgState.destroyed || mgState.inFlight.wd_action) return;
+	if (action === 'webdav_start' && !mgState.canStartWebdav) {
+		showMsg('wd_msg', 'warn', tr('Start requires an enabled, stopped share.', 'Для запуска выберите включённую, но остановленную папку WebDAV.'));
+		return;
+	}
+	allowWebdavStart(false);
 	clearMsg('wd_msg');
 	apiPost('wd_action', { action: action }, function(err, data) {
 		if (err) {
@@ -715,6 +740,13 @@ function onWebdavSimpleAction(action, okMsg) {
 		}
 		if (data && data.ok === false) {
 			showMsg('wd_msg', 'err', data.error || tr('Operation failed.', 'Операция не выполнена.'));
+			return;
+		}
+		// start_server can return success without starting. Never use a pre-action poll.
+		if (mgState.xhrs.wd_status) mgState.xhrs.wd_status.abort();
+		if (action === 'webdav_start') {
+			loadWebdavStatus(okMsg);
+			loadWebdavLogs();
 			return;
 		}
 		if (action === 'webdav_disable') hideOneTimePassword();
@@ -745,8 +777,8 @@ function onWebdavAddUser() {
 	var user = $.trim($('#wd_new_user').val());
 	var pass = $('#wd_new_pass').val() || '';
 	var mode = ($('#wd_new_mode').val() === 'rw') ? 'rw' : 'ro';
-	if (!/^[A-Za-z0-9._-]{1,32}$/.test(user)) {
-		showMsg('wd_msg', 'err', tr('Invalid username (1-32 letters, digits, . _ -).', 'Недопустимое имя пользователя (1–32 символа: латиница, цифры, . _ -).'));
+	if (user === 'dav' || !/^[A-Za-z0-9_-]{1,32}$/.test(user)) {
+		showMsg('wd_msg', 'err', tr('Use 1–32 letters, digits, _ or -. The name dav is reserved.', 'Используйте 1–32 символа: латиница, цифры, _ или -. Имя dav зарезервировано.'));
 		return;
 	}
 	if (pass.length < 8 || pass.length > 128) {
@@ -766,7 +798,7 @@ function onWebdavAddUser() {
 }
 
 function onWebdavDelUser(user) {
-	if (!user) return;
+	if (user === 'dav' || !/^[A-Za-z0-9_-]{1,32}$/.test(user)) return;
 	if (!confirm(tr('Delete WebDAV user "', 'Удалить пользователя WebDAV "') + user + '"?')) return;
 	clearMsg('wd_msg');
 	apiPost('wd_user', { action: 'webdav_del_user', user: user }, function(err, data) {
@@ -790,12 +822,13 @@ function refreshWebdav() {
 
 function loadSyncStatus() {
 	apiGet('sync_status', { action: 'sync_status' }, function(err, data) {
+		if (mgState.activeTab !== 'sync') return;
+		mgState.backoffMs = (err || !data || data.ok === false) ? Math.min(Math.max(mgState.backoffMs * 2, 10000), 60000) : 0;
+		schedulePoll();
 		if (err) {
-			mgState.backoffMs = Math.min(Math.max(mgState.backoffMs * 2, 4000), 30000);
 			showMsg('sync_msg', 'err', tr('Failed to load sync status: ', 'Не удалось получить статус синхронизации: ') + err);
 			return;
 		}
-		mgState.backoffMs = 0;
 		if (!data || data.ok === false) {
 			showMsg('sync_msg', 'warn', (data && data.error) || tr('Sync helper unavailable.', 'Сервис синхронизации недоступен.'));
 			return;
@@ -827,8 +860,8 @@ function loadSyncStatus() {
 		$('#st_start_btn').prop('disabled', !stInstalled || stRunning);
 		$('#st_stop_btn').prop('disabled', !stInstalled || !stRunning);
 
-		var jobs = data.jobs || (data.rclone && data.rclone.jobs) || [];
-		renderSyncJobs(jobs);
+		var rc = data.rclone || {};
+		renderSyncJobs(rc.jobs || data.jobs || [], rc.last_status);
 		var errs = data.errors || (data.rclone && data.rclone.errors) || [];
 		renderSyncErrors(errs);
 	});
@@ -852,8 +885,12 @@ function loadSyncRemotes() {
 }
 
 function loadSyncLogs() {
-	apiGet('sync_logs', { action: 'sync_logs' }, function(err, data, raw) {
-		if (err) return;
+	var target = $('#sync_log_target').val() || 'rclone';
+	if (!/^(rclone|syncthing|errors)$/.test(target)) return;
+	$('#sync_logs').text('…');
+	apiGet('sync_logs_' + target, { action: 'sync_logs', target: target }, function(err, data, raw) {
+		if ($('#sync_log_target').val() !== target) return;
+		if (err) { $('#sync_logs').text(err); return; }
 		var txt = '';
 		if (data) {
 			if (Array.isArray(data.logs)) txt = data.logs.join('\n');
@@ -867,7 +904,10 @@ function loadSyncLogs() {
 	});
 }
 
-function renderSyncJobs(jobs) {
+function renderSyncJobs(jobs, last) {
+	// last_status is global, not the result of every configured job.
+	var summary = last && last.job_id ? last.job_id + ': ' + last.status + ' (' + last.exit_code + ') ' + (last.timestamp || '') : '—';
+	$('#rc_last').text(summary);
 	var tbody = $('#rc_jobs_body');
 	if (!Array.isArray(jobs) || jobs.length === 0) {
 		tbody.html('<tr><td colspan="7" class="mg-muted">' + escHtml(tr('No rclone jobs configured.', 'Задания rclone не настроены.')) + '</td></tr>');
@@ -877,18 +917,19 @@ function renderSyncJobs(jobs) {
 	for (var i = 0; i < jobs.length; i++) {
 		var j = jobs[i] || {};
 		var id = j.id || '';
-		var statusTxt = j.last_status || j.status || tr('Idle', 'Ожидание');
-		var errTxt = j.last_error || j.error || '';
+		var latest = last && last.job_id === id ? last : null;
+		var statusTxt = latest ? latest.status : '—';
+		var errTxt = latest && latest.error;
 		var statusHtml = escHtml(statusTxt);
 		if (errTxt) {
 			statusHtml += '<div class="mg-danger mg-mono">' + escHtml(errTxt) + '</div>';
 		}
-		var bw = (j.bwlimit && String(j.bwlimit) !== '0') ? (String(j.bwlimit) + ' KB/s') : tr('Unlimited', 'Без лимита');
+		var bw = (j.bwlimit_kbps && String(j.bwlimit_kbps) !== '0') ? (String(j.bwlimit_kbps) + ' KB/s') : tr('Unlimited', 'Без лимита');
 		html += '<tr>' +
 			'<td class="mg-mono">' + escHtml(id) + '</td>' +
-			'<td class="mg-mono">' + escHtml(j.source || '') + '</td>' +
-			'<td class="mg-mono">' + escHtml(j.remote || '') + '</td>' +
-			'<td class="mg-mono">' + escHtml(j.cron || '') + '</td>' +
+			'<td class="mg-mono">' + escHtml(j.source_path || '') + '</td>' +
+			'<td class="mg-mono">' + escHtml(j.remote_dest || '') + '</td>' +
+			'<td class="mg-mono">' + escHtml(j.schedule_cron || '') + '</td>' +
 			'<td>' + escHtml(bw) + '</td>' +
 			'<td>' + statusHtml + '</td>' +
 			'<td><div class="mg-inline-row">' +
@@ -898,6 +939,7 @@ function renderSyncJobs(jobs) {
 			'</tr>';
 	}
 	tbody.html(html);
+	setRunBusy(!!mgState.runJob || !!mgState.inFlight.sync_job);
 }
 
 function renderSyncErrors(errs) {
@@ -944,31 +986,38 @@ function onSyncSavePort() {
 	});
 }
 
+function validRemote(dest) {
+	if (!/^[A-Za-z0-9_.][A-Za-z0-9_.-]*:/.test(dest) || dest.length > 256 ||
+		/[\x00-\x1f\x7f|;&\x60$"']/.test(dest)) return false;
+	return !/(^|\/)\.\.(\/|$)/.test(dest.slice(dest.indexOf(':') + 1));
+}
+
 function onAddJob() {
+	if (mgState.runJob) return;
 	clearMsg('sync_msg');
 	var id = $.trim($('#rc_job_id').val());
 	var source = $.trim($('#rc_job_src').val());
 	var remote = $.trim($('#rc_job_remote').val());
 	var cron = $.trim($('#rc_job_cron').val());
 	var bw = $.trim($('#rc_job_bw').val() || '0');
-	if (!/^[A-Za-z0-9._-]{1,32}$/.test(id)) {
-		showMsg('sync_msg', 'err', tr('Job ID must be 1–32 letters, digits, . _ -.', 'ID задания: 1–32 символа (латиница, цифры, . _ -).'));
+	if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) {
+		showMsg('sync_msg', 'err', tr('Job ID must be 1–32 letters, digits, _ or -.', 'ID задания: 1–32 символа (латиница, цифры, _ или -).'));
 		return;
 	}
 	if (!validSharePath(source)) {
 		showMsg('sync_msg', 'err', tr('Source path must be under /tmp/mnt/VOLUME/FOLDER.', 'Путь источника должен начинаться с /tmp/mnt/VOLUME/FOLDER.'));
 		return;
 	}
-	if (!remote || remote.length > 256 || /[\x00-\x1f\x7f]/.test(remote)) {
+	if (!validRemote(remote)) {
 		showMsg('sync_msg', 'err', tr('Enter a valid remote destination (e.g. remote:bucket/path).', 'Укажите корректный удалённый путь (например, remote:bucket/path).'));
 		return;
 	}
-	if (!/^[0-9*\/,\- ]{1,64}$/.test(cron)) {
-		showMsg('sync_msg', 'err', tr('Invalid cron expression.', 'Недопустимое cron-выражение.'));
+	if (cron.split(/ +/).length !== 5 || !/^[0-9*\/,\- ]{1,64}$/.test(cron)) {
+		showMsg('sync_msg', 'err', tr('Enter five cron fields, e.g. 0 3 * * *.', 'Укажите пять полей cron, например 0 3 * * *.'));
 		return;
 	}
 	var bwNum = parseInt(bw, 10);
-	if (isNaN(bwNum) || bwNum < 0 || bwNum > 1048576) {
+	if (!/^[0-9]+$/.test(bw) || bwNum < 0 || bwNum > 1048576) {
 		showMsg('sync_msg', 'err', tr('Bandwidth limit must be 0–1048576 KB/s.', 'Лимит скорости: 0–1048576 КБ/с.'));
 		return;
 	}
@@ -993,20 +1042,59 @@ function onAddJob() {
 	});
 }
 
+function setRunBusy(active) {
+	$('.rc-run-job, .rc-del-job, #rc_add_job_btn').prop('disabled', active);
+}
+
+function scheduleRunPoll() {
+	clearTimeout(mgState.runTimer);
+	if (!mgState.runJob || mgState.activeTab !== 'sync' || mgState.destroyed || document.hidden) return;
+	mgState.runTimer = setTimeout(function() {
+		var job = mgState.runJob;
+		if (!job || mgState.activeTab !== 'sync' || mgState.destroyed || document.hidden) return;
+		apiGet('rc_job_status', { action: 'job_status', job_id: job.id }, function(err, d) {
+			if (job !== mgState.runJob) return;
+			if (err) {
+				job.delay = Math.min(job.delay * 2, 30000);
+				showMsg('sync_msg', 'warn', tr('Waiting for job status: ', 'Ожидание результата задания: ') + job.name);
+				scheduleRunPoll();
+				return;
+			}
+			job.delay = 3000;
+			if (d && d.ok !== false && d.state === 'running') { scheduleRunPoll(); return; }
+			mgState.runJob = null;
+			setRunBusy(false);
+			if (!d || d.ok === false || d.state !== 'ok') {
+				showMsg('sync_msg', 'err', tr('Job failed: ', 'Ошибка задания: ') + job.name + ' ' + ((d && (d.error || d.log)) || ''));
+			} else {
+				showMsg('sync_msg', 'ok', tr('Job completed: ', 'Задание выполнено: ') + job.name);
+			}
+			if (mgState.activeTab === 'sync' && !document.hidden) {
+				loadSyncStatus();
+				loadSyncLogs();
+			}
+		});
+	}, mgState.runJob.delay);
+}
+
 function onRunJob(id) {
-	clearMsg('sync_msg');
-	apiPost('sync_job', { action: 'sync_run_job', id: id }, function(err, data) {
-		if (err || (data && data.ok === false)) {
+	if (mgState.runJob || mgState.inFlight.sync_job || !/^[A-Za-z0-9_-]{1,32}$/.test(id)) return;
+	setRunBusy(true);
+	showMsg('sync_msg', 'warn', tr('Starting job: ', 'Запуск задания: ') + id);
+	apiPost('sync_job', { action: 'sync_run_job_start', id: id }, function(err, data) {
+		if (err || !data || data.ok !== true || !data.job_id) {
+			setRunBusy(false);
 			showMsg('sync_msg', 'err', (data && data.error) || err || tr('Failed to start job.', 'Не удалось запустить задание.'));
 			return;
 		}
-		showMsg('sync_msg', 'ok', tr('Job started: ', 'Задание запущено: ') + id);
-		loadSyncStatus();
-		loadSyncLogs();
+		mgState.runJob = { id: data.job_id, name: id, delay: 3000 };
+		showMsg('sync_msg', 'warn', tr('Job in progress: ', 'Задание выполняется: ') + id);
+		scheduleRunPoll();
 	});
 }
 
 function onDelJob(id) {
+	if (mgState.runJob || !/^[A-Za-z0-9_-]{1,32}$/.test(id)) return;
 	if (!confirm(tr('Delete rclone job "', 'Удалить задание rclone "') + id + '"?')) return;
 	clearMsg('sync_msg');
 	apiPost('sync_job', { action: 'sync_del_job', id: id }, function(err, data) {
@@ -1039,13 +1127,15 @@ function schedulePoll() {
 		} else {
 			loadSyncStatus();
 		}
-		schedulePoll();
 	}, delay);
 }
 
 function cleanup() {
 	mgState.destroyed = true;
+	allowWebdavStart(false);
+	clearTimeout(mgState.runTimer);
 	hideOneTimePassword();
+	$('#wd_new_pass').val('');
 	if (mgState.pollTimer) {
 		clearTimeout(mgState.pollTimer);
 		mgState.pollTimer = null;
@@ -1095,18 +1185,27 @@ function bindEvents() {
 	$('#rc_jobs_body').on('click', '.rc-del-job', function() { onDelJob($(this).attr('data-id')); });
 	$('#sync_refresh_btn').on('click', refreshSync);
 	$('#sync_logs_btn').on('click', loadSyncLogs);
+	$('#sync_log_target').on('change', loadSyncLogs);
 
 	document.addEventListener('visibilitychange', function() {
 		if (document.hidden) {
-			if (mgState.pollTimer) { clearTimeout(mgState.pollTimer); mgState.pollTimer = null; }
+			clearTimeout(mgState.pollTimer);
+			clearTimeout(mgState.runTimer);
 		} else if (!mgState.destroyed) {
 			if (mgState.activeTab === 'webdav') loadWebdavStatus();
 			else loadSyncStatus();
-			schedulePoll();
+			scheduleRunPoll();
 		}
 	});
 	window.addEventListener('pagehide', cleanup);
-	$(window).on('unload', cleanup);
+	window.addEventListener('pageshow', function(event) {
+		if (!event.persisted) return;
+		mgState.destroyed = false;
+		setRunBusy(!!mgState.runJob);
+		if (mgState.activeTab === 'webdav') refreshWebdav();
+		else refreshSync();
+		scheduleRunPoll();
+	});
 }
 
 function initial() {
@@ -1114,7 +1213,6 @@ function initial() {
 	applyI18n();
 	bindEvents();
 	refreshWebdav();
-	schedulePoll();
 }
 </script>
 </head>
@@ -1239,7 +1337,7 @@ function initial() {
                           </div>
                           <div class="mg-btn-row">
                             <button type="button" id="wd_enable_btn" class="mg-btn mg-btn-primary" data-en="Enable &amp; Generate Password" data-ru="Включить и создать пароль">Enable &amp; Generate Password</button>
-                            <button type="button" id="wd_start_btn" class="mg-btn" data-en="Start" data-ru="Запустить">Start</button>
+                            <button type="button" id="wd_start_btn" disabled="disabled" class="mg-btn" data-en="Start" data-ru="Запустить">Start</button>
                             <button type="button" id="wd_stop_btn" class="mg-btn" data-en="Stop" data-ru="Остановить">Stop</button>
                             <button type="button" id="wd_disable_btn" class="mg-btn mg-btn-danger" data-en="Disable" data-ru="Отключить">Disable</button>
                           </div>
@@ -1345,6 +1443,7 @@ function initial() {
 
                         <div class="mg-card">
                           <div class="mg-card-title" data-en="rclone Scheduled Backup Jobs" data-ru="Задания резервного копирования rclone">rclone Scheduled Backup Jobs</div>
+                          <div class="mg-muted"><span data-en="Last run:" data-ru="Последний запуск:">Last run:</span> <span id="rc_last" class="mg-mono">—</span></div>
                           <div class="mg-table-wrap">
                             <table class="mg-table">
                               <thead>
@@ -1406,6 +1505,12 @@ function initial() {
                         <div class="mg-card">
                           <div class="mg-card-title">
                             <span data-en="Sync Logs" data-ru="Журнал синхронизации">Sync Logs</span>
+                            <label for="sync_log_target" data-en="Log:" data-ru="Журнал:">Log:</label>
+                            <select class="mg-select" id="sync_log_target">
+                              <option value="rclone">rclone</option>
+                              <option value="syncthing">Syncthing</option>
+                              <option value="errors" data-en="rclone errors" data-ru="Ошибки rclone">rclone errors</option>
+                            </select>
                             <button type="button" id="sync_logs_btn" class="mg-btn mg-btn-sm" data-en="Refresh Logs" data-ru="Обновить журнал">Refresh Logs</button>
                           </div>
                           <pre id="sync_logs" class="mg-log mg-mono">—</pre>

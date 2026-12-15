@@ -234,7 +234,11 @@ var SECRET_FIELDS = ['ntfy_token', 'gotify_token', 'webhook_secret', 'smtp_pass'
 var EVENT_KEYS = ['wan_down', 'wan_up', 'vpn_down', 'dns_error', 'service_error', 'usb_event', 'overheat', 'update_available'];
 
 var nfState = {
+	configReady: false,
+	webhookUrl: '',
 	savedSecrets: {},
+	testJob: null,
+	testTimer: null,
 	clearSecrets: {},
 	inFlight: {},
 	xhrs: {},
@@ -274,20 +278,6 @@ function parseJsonSafe(raw) {
 	var t = raw.trim();
 	if (!t) return null;
 	try { return JSON.parse(t); } catch (e) { return null; }
-}
-
-function parseKvLines(raw) {
-	var out = {};
-	var lines = String(raw || '').split(/\r?\n/);
-	for (var i = 0; i < lines.length; i++) {
-		var ln = $.trim(lines[i]);
-		if (!ln || ln.charAt(0) === '#') continue;
-		var eq = ln.indexOf('=');
-		if (eq > 0) {
-			out[$.trim(ln.slice(0, eq))] = $.trim(ln.slice(eq + 1));
-		}
-	}
-	return out;
 }
 
 function isTruthy(v) {
@@ -348,9 +338,16 @@ function apiPost(key, params, cb) {
 function validOptionalUrl(u) {
 	var s = $.trim(u || '');
 	if (!s) return true;
-	if (s.length > 512) return false;
-	if (!/^https?:\/\//i.test(s)) return false;
-	return !/[\s"'`$;|&\\<>]/.test(s);
+	if (s.length > 512 || /[\s"'@$\x60;|&\\<>\x00-\x1f\x7f]/.test(s)) return false;
+	if (/^https:\/\/[^/?#]+/.test(s)) return true;
+	var m = /^http:\/\/([0-9]+(?:\.[0-9]+){3})(?::[0-9]+)?(?:[/?]|$)/.exec(s);
+	if (!m) return false;
+	var ip = m[1].split('.');
+	for (var i = 0; i < ip.length; i++) {
+		if (Number(ip[i]) > 255 || (ip[i].length > 1 && ip[i][0] === '0')) return false;
+	}
+	return ip[0] === '10' || (ip[0] === '172' && +ip[1] >= 16 && +ip[1] <= 31) ||
+		(ip[0] === '192' && ip[1] === '168');
 }
 
 function noCtl(s) {
@@ -359,31 +356,28 @@ function noCtl(s) {
 
 function loadStatus() {
 	apiGet('nf_status', { action: 'notify_status' }, function(err, data) {
-		if (err) {
-			nfState.backoffMs = Math.min(Math.max(nfState.backoffMs * 2, 4000), 30000);
-			showMsg('err', tr('Failed to read notification status: ', 'Не удалось получить статус уведомлений: ') + err);
+		var cfg = data && data.config;
+		if (err || !cfg || data.ok === false) {
+			nfState.backoffMs = Math.min(Math.max(nfState.backoffMs * 2, 12000), 60000);
+			schedulePoll();
+			showMsg('err', (data && data.error) || tr('Failed to read notification status.', 'Не удалось получить статус уведомлений.'));
 			return;
 		}
 		nfState.backoffMs = 0;
-		if (!data || data.ok === false) {
-			showMsg('warn', (data && data.error) || tr('Notification helper unavailable.', 'Сервис уведомлений недоступен.'));
-			return;
-		}
-		var enabled = isTruthy(data.enabled);
+		schedulePoll();
+		var enabled = isTruthy(cfg.enabled);
 		setBadge('nf_status_enabled', enabled ? 'mg-ok' : 'mg-warn', enabled ? tr('Enabled', 'Включены') : tr('Disabled', 'Отключены'));
-		var chList = [];
-		if (Array.isArray(data.active_channels)) {
-			chList = data.active_channels;
-		} else {
-			if (isTruthy(data.syslog_enabled)) chList.push('syslog');
-			if (isTruthy(data.ntfy_enabled)) chList.push('ntfy');
-			if (isTruthy(data.gotify_enabled)) chList.push('gotify');
-			if (isTruthy(data.webhook_enabled)) chList.push('webhook');
-			if (isTruthy(data.smtp_enabled)) chList.push('smtp');
+		var channels = ['syslog', 'ntfy', 'gotify', 'webhook', 'smtp'].filter(function(k) {
+			return enabled && cfg[k] && isTruthy(cfg[k].enabled);
+		});
+		$('#nf_active_channels').text(channels.length ? channels.join(', ') : tr('None', 'Нет'));
+		var last = data.last_sent || {}, latest = 0, eventName = '';
+		for (var i = 0; i < EVENT_KEYS.length; i++) {
+			var key = EVENT_KEYS[i], ts = Number(last[key]);
+			if (isFinite(ts) && ts > latest) { latest = ts; eventName = key; }
 		}
-		$('#nf_active_channels').text(chList.length ? chList.join(', ') : tr('None', 'Нет'));
-		$('#nf_last_sent').text(data.last_sent || tr('Never', 'Не отправлялось'));
-		$('#nf_sent_count').text(String(data.sent_count !== undefined ? data.sent_count : 0));
+		$('#nf_last_sent').text(latest ? eventName + ': ' + new Date(latest * 1000).toLocaleString() : tr('Never', 'Не отправлялось'));
+		$('#nf_cooldown').text(cfg.cooldown_sec + tr(' s', ' с'));
 	});
 }
 
@@ -404,57 +398,58 @@ function updateSecretPlaceholder(field) {
 	}
 }
 
+function setConfigReady(ready) {
+	nfState.configReady = ready;
+	$('#nf_save_btn').prop('disabled', !ready);
+}
+
+function renderConfig(data) {
+	var cfg = data && (data.config || data);
+	if (!cfg || data.ok === false || !cfg.events || !cfg.syslog || !cfg.ntfy ||
+		!cfg.gotify || !cfg.webhook || !cfg.smtp) return false;
+	$('#nf_enabled').prop('checked', isTruthy(cfg.enabled));
+	$('#cooldown_sec').val(String(cfg.cooldown_sec === undefined ? 300 : cfg.cooldown_sec));
+	$('#syslog_enabled').prop('checked', isTruthy(cfg.syslog.enabled));
+	$('#ntfy_enabled').prop('checked', isTruthy(cfg.ntfy.enabled));
+	$('#ntfy_url').val(cfg.ntfy.url || '');
+	$('#ntfy_topic').val(cfg.ntfy.topic || '');
+	$('#gotify_enabled').prop('checked', isTruthy(cfg.gotify.enabled));
+	$('#gotify_url').val(cfg.gotify.url || '');
+	$('#webhook_enabled').prop('checked', isTruthy(cfg.webhook.enabled));
+	nfState.webhookUrl = cfg.webhook.url || '';
+	$('#webhook_url').val(nfState.webhookUrl);
+	$('#smtp_enabled').prop('checked', isTruthy(cfg.smtp.enabled));
+	$('#smtp_server').val(cfg.smtp.server || '');
+	$('#smtp_port').val(String(cfg.smtp.port || 465));
+	$('#smtp_user').val(cfg.smtp.user || '');
+	$('#smtp_from').val(cfg.smtp.from || '');
+	$('#smtp_to').val(cfg.smtp.to || '');
+	nfState.savedSecrets = {
+		ntfy_token: isTruthy(cfg.ntfy.token_configured),
+		gotify_token: isTruthy(cfg.gotify.token_configured),
+		webhook_secret: isTruthy(cfg.webhook.secret_configured),
+		smtp_pass: isTruthy(cfg.smtp.pass_configured)
+	};
+	for (var i = 0; i < SECRET_FIELDS.length; i++) {
+		var k = SECRET_FIELDS[i];
+		nfState.clearSecrets[k] = false;
+		$('#' + k).val('');
+		updateSecretPlaceholder(k);
+	}
+	for (var j = 0; j < EVENT_KEYS.length; j++) {
+		var key = EVENT_KEYS[j];
+		$('#ev_' + key).prop('checked', isTruthy(cfg.events[key]));
+	}
+	setConfigReady(true);
+	return true;
+}
+
 function loadConfig() {
-	apiGet('nf_config', { action: 'notify_config' }, function(err, data, raw) {
-		if (err) return;
-		var cfg = {};
-		if (data && data.ok !== false) {
-			cfg = data.config || data;
-		} else if (raw && !data) {
-			cfg = parseKvLines(raw);
-		} else {
-			return;
-		}
-		$('#nf_enabled').prop('checked', isTruthy(cfg.enabled));
-		var cd = parseInt(cfg.cooldown_sec !== undefined ? cfg.cooldown_sec : 300, 10);
-		$('#cooldown_sec').val(String(isNaN(cd) ? 300 : cd));
-
-		$('#syslog_enabled').prop('checked', isTruthy(cfg.syslog_enabled));
-		$('#ntfy_enabled').prop('checked', isTruthy(cfg.ntfy_enabled));
-		$('#ntfy_url').val(cfg.ntfy_url || '');
-		$('#ntfy_topic').val(cfg.ntfy_topic || '');
-
-		$('#gotify_enabled').prop('checked', isTruthy(cfg.gotify_enabled));
-		$('#gotify_url').val(cfg.gotify_url || '');
-
-		$('#webhook_enabled').prop('checked', isTruthy(cfg.webhook_enabled));
-		$('#webhook_url').val(cfg.webhook_url || '');
-
-		$('#smtp_enabled').prop('checked', isTruthy(cfg.smtp_enabled));
-		$('#smtp_server').val(cfg.smtp_server || '');
-		var sp = parseInt(cfg.smtp_port || 587, 10);
-		$('#smtp_port').val(String(isNaN(sp) ? 587 : sp));
-		$('#smtp_user').val(cfg.smtp_user || '');
-		$('#smtp_from').val(cfg.smtp_from || '');
-		$('#smtp_to').val(cfg.smtp_to || '');
-
-		for (var i = 0; i < SECRET_FIELDS.length; i++) {
-			var k = SECRET_FIELDS[i];
-			var rawVal = cfg[k];
-			var isSaved = isTruthy(cfg[k + '_set']) || (rawVal !== undefined && rawVal !== null && String(rawVal) !== '' && String(rawVal) !== '0');
-			nfState.savedSecrets[k] = Boolean(isSaved);
-			nfState.clearSecrets[k] = false;
-			$('#' + k).val('');
-			updateSecretPlaceholder(k);
-		}
-
-		var evMap = (cfg.events && typeof cfg.events === 'object') ? cfg.events : {};
-		for (var j = 0; j < EVENT_KEYS.length; j++) {
-			var ek = EVENT_KEYS[j];
-			var ev = cfg[ek];
-			if (ev === undefined) ev = cfg['event_' + ek];
-			if (ev === undefined) ev = evMap[ek];
-			$('#ev_' + ek).prop('checked', isTruthy(ev));
+	if (nfState.inFlight.nf_cfg) return;
+	setConfigReady(false);
+	apiGet('nf_config', { action: 'notify_config' }, function(err, data) {
+		if (err || !renderConfig(data)) {
+			showMsg('err', tr('Unable to load settings. Refresh before saving.', 'Не удалось загрузить настройки. Обновите их перед сохранением.'));
 		}
 	});
 }
@@ -479,35 +474,37 @@ function secretValueForSubmit(field) {
 	var entered = $('#' + field).val() || '';
 	if (nfState.clearSecrets[field]) return '';
 	if (entered !== '') return entered;
-	if (nfState.savedSecrets[field]) return '__KEEP__';
-	return '';
+	return '__KEEP__';
 }
 
 function onSaveConfig() {
+	if (!nfState.configReady || nfState.inFlight.nf_cfg) return;
 	clearMsg();
-	var cd = parseInt($.trim($('#cooldown_sec').val()), 10);
-	if (isNaN(cd) || cd < 0 || cd > 86400) {
+	var cd = $.trim($('#cooldown_sec').val());
+	if (!/^\d+$/.test(cd) || +cd > 86400) {
 		showMsg('err', tr('Cooldown must be 0–86400 seconds.', 'Период подавления повторов: 0–86400 сек.'));
 		return;
 	}
 	var ntfyUrl = $.trim($('#ntfy_url').val());
 	var gotifyUrl = $.trim($('#gotify_url').val());
 	var webhookUrl = $.trim($('#webhook_url').val());
-	if (!validOptionalUrl(ntfyUrl)) {
-		showMsg('err', tr('Invalid ntfy server URL (must start with http:// or https://).', 'Некорректный URL сервера ntfy (должен начинаться с http:// или https://).'));
+	var keepWebhook = webhookUrl === nfState.webhookUrl;
+	if (!validOptionalUrl(ntfyUrl) || !validOptionalUrl(gotifyUrl) || (!keepWebhook && !validOptionalUrl(webhookUrl))) {
+		showMsg('err', tr('Use an HTTPS URL without @. HTTP is allowed only for a private LAN IPv4 address.',
+			'Используйте HTTPS без @. HTTP разрешён только для частного IPv4-адреса локальной сети.'));
 		return;
 	}
-	if (!validOptionalUrl(gotifyUrl)) {
-		showMsg('err', tr('Invalid Gotify server URL (must start with http:// or https://).', 'Некорректный URL сервера Gotify (должен начинаться с http:// или https://).'));
+	if (!keepWebhook && /\?\*\*\*$/.test(webhookUrl)) {
+		showMsg('err', tr('Enter the complete webhook URL including its query.', 'Введите полный URL вебхука с параметрами запроса.'));
 		return;
 	}
-	if (!validOptionalUrl(webhookUrl)) {
-		showMsg('err', tr('Invalid Webhook URL (must start with http:// or https://).', 'Некорректный URL Webhook (должен начинаться с http:// или https://).'));
+	var topic = $.trim($('#ntfy_topic').val());
+	if (!/^[A-Za-z0-9._-]{0,64}$/.test(topic)) {
+		showMsg('err', tr('ntfy topic: up to 64 letters, digits, dot, _ or -.', 'Топик ntfy: до 64 символов (латиница, цифры, точка, _ или -).'));
 		return;
 	}
-	var smtpPortStr = $.trim($('#smtp_port').val() || '587');
-	var smtpPort = parseInt(smtpPortStr, 10);
-	if (isNaN(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
+	var smtpPort = $.trim($('#smtp_port').val() || '465');
+	if (!/^\d+$/.test(smtpPort) || +smtpPort < 1 || +smtpPort > 65535) {
 		showMsg('err', tr('SMTP port must be 1–65535.', 'Порт SMTP должен быть в диапазоне 1–65535.'));
 		return;
 	}
@@ -518,13 +515,13 @@ function onSaveConfig() {
 		['syslog_enabled', $('#syslog_enabled').is(':checked') ? '1' : '0'],
 		['ntfy_enabled', $('#ntfy_enabled').is(':checked') ? '1' : '0'],
 		['ntfy_url', ntfyUrl],
-		['ntfy_topic', $.trim($('#ntfy_topic').val())],
+		['ntfy_topic', topic],
 		['ntfy_token', secretValueForSubmit('ntfy_token')],
 		['gotify_enabled', $('#gotify_enabled').is(':checked') ? '1' : '0'],
 		['gotify_url', gotifyUrl],
 		['gotify_token', secretValueForSubmit('gotify_token')],
 		['webhook_enabled', $('#webhook_enabled').is(':checked') ? '1' : '0'],
-		['webhook_url', webhookUrl],
+		['webhook_url', keepWebhook ? '__KEEP__' : webhookUrl],
 		['webhook_secret', secretValueForSubmit('webhook_secret')],
 		['smtp_enabled', $('#smtp_enabled').is(':checked') ? '1' : '0'],
 		['smtp_server', $.trim($('#smtp_server').val())],
@@ -537,7 +534,7 @@ function onSaveConfig() {
 
 	for (var i = 0; i < EVENT_KEYS.length; i++) {
 		var ek = EVENT_KEYS[i];
-		pairs.push([ek, $('#ev_' + ek).is(':checked') ? '1' : '0']);
+		pairs.push(['ev_' + ek, $('#ev_' + ek).is(':checked') ? '1' : '0']);
 	}
 
 	var lines = [];
@@ -551,27 +548,68 @@ function onSaveConfig() {
 		lines.push(k + '=' + v);
 	}
 
+	setConfigReady(false);
 	apiPost('nf_cfg', { action: 'notify_set_config', config: lines.join('\n') }, function(err, data) {
-		if (err || (data && data.ok === false)) {
+		if (err || !renderConfig(data)) {
+			setConfigReady(true);
 			showMsg('err', (data && data.error) || err || tr('Failed to save notification settings.', 'Не удалось сохранить настройки уведомлений.'));
 			return;
 		}
 		showMsg('ok', tr('Notification settings saved.', 'Настройки уведомлений сохранены.'));
-		loadConfig();
 		loadStatus();
 	});
 }
 
+function testBusy(active) {
+	$('.nf-test-btn, #nf_test_all_btn').prop('disabled', active);
+}
+
+function scheduleTestPoll() {
+	clearTimeout(nfState.testTimer);
+	if (!nfState.testJob || nfState.destroyed || document.hidden) return;
+	nfState.testTimer = setTimeout(function() {
+		var job = nfState.testJob;
+		if (!job || nfState.destroyed || document.hidden) return;
+		apiGet('nf_job', { action: 'job_status', job_id: job.id }, function(err, d) {
+			if (job !== nfState.testJob) return;
+			if (err) {
+				job.delay = Math.min(job.delay * 2, 30000);
+				showMsg('warn', tr('Waiting for test status…', 'Ожидание результата теста…'));
+				scheduleTestPoll();
+				return;
+			}
+			job.delay = 3000;
+			if (d && d.ok !== false && d.state === 'running') { scheduleTestPoll(); return; }
+			nfState.testJob = null;
+			testBusy(false);
+			var log = $.trim(String((d && d.log) || ''));
+			var result = parseJsonSafe(log.split(/\r?\n/).pop());
+			if (!d || d.ok === false || d.state !== 'ok' || !result ||
+				!(result.sent > 0) || !Array.isArray(result.errors) || result.errors.length) {
+				var reason = (d && d.error) || (result && Array.isArray(result.errors) && result.errors.join(', ')) ||
+					(result && result.sent === 0 ? tr('No channel sent a message.', 'Ни один канал не отправил сообщение.') : log);
+				showMsg('err', tr('Test failed: ', 'Ошибка теста: ') + (reason || job.channel));
+			} else {
+				showMsg('ok', tr('Test sent. Channels: ', 'Тест отправлен. Каналов: ') + result.sent);
+			}
+			loadLogs();
+			loadStatus();
+		});
+	}, nfState.testJob.delay);
+}
+
 function onTestChannel(channel) {
-	clearMsg();
-	apiPost('nf_test', { action: 'notify_test', channel: channel }, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('err', tr('Test failed (', 'Ошибка теста (') + channel + '): ' + ((data && data.error) || err || 'failed'));
+	if (nfState.testJob || nfState.inFlight.nf_test) return;
+	testBusy(true);
+	showMsg('warn', tr('Testing saved settings…', 'Тест сохранённых настроек…'));
+	apiPost('nf_test', { action: 'notify_test_start', channel: channel }, function(err, data) {
+		if (err || !data || data.ok !== true || !data.job_id) {
+			testBusy(false);
+			showMsg('err', tr('Test failed (', 'Ошибка теста (') + channel + '): ' + ((data && data.error) || err || tr('No job ID.', 'Нет ID задания.')));
 			return;
 		}
-		showMsg('ok', tr('Test sent to channel: ', 'Тест отправлен в канал: ') + channel);
-		loadLogs();
-		loadStatus();
+		nfState.testJob = { id: data.job_id, channel: channel, delay: 3000 };
+		scheduleTestPoll();
 	});
 }
 
@@ -588,12 +626,12 @@ function schedulePoll() {
 	nfState.pollTimer = setTimeout(function() {
 		if (nfState.destroyed || document.hidden) return;
 		loadStatus();
-		schedulePoll();
 	}, delay);
 }
 
 function cleanup() {
 	nfState.destroyed = true;
+	clearTimeout(nfState.testTimer);
 	if (nfState.pollTimer) { clearTimeout(nfState.pollTimer); nfState.pollTimer = null; }
 	for (var k in nfState.xhrs) {
 		if (Object.prototype.hasOwnProperty.call(nfState.xhrs, k)) {
@@ -624,14 +662,22 @@ function bindEvents() {
 
 	document.addEventListener('visibilitychange', function() {
 		if (document.hidden) {
-			if (nfState.pollTimer) { clearTimeout(nfState.pollTimer); nfState.pollTimer = null; }
+			clearTimeout(nfState.pollTimer);
+			clearTimeout(nfState.testTimer);
 		} else if (!nfState.destroyed) {
 			loadStatus();
-			schedulePoll();
+			scheduleTestPoll();
 		}
 	});
 	window.addEventListener('pagehide', cleanup);
-	$(window).on('unload', cleanup);
+	window.addEventListener('pageshow', function(event) {
+		if (!event.persisted) return;
+		nfState.destroyed = false;
+		testBusy(!!nfState.testJob);
+		if (!nfState.configReady) loadConfig();
+		loadStatus();
+		scheduleTestPoll();
+	});
 }
 
 function initial() {
@@ -639,7 +685,6 @@ function initial() {
 	applyI18n();
 	bindEvents();
 	refreshAll();
-	schedulePoll();
 }
 </script>
 </head>
@@ -698,8 +743,8 @@ function initial() {
                             <div class="mg-stat-val mg-mono" id="nf_last_sent">—</div>
                           </div>
                           <div class="mg-stat">
-                            <div class="mg-stat-label" data-en="Sent Count" data-ru="Отправлено">Sent Count</div>
-                            <div class="mg-stat-val mg-mono" id="nf_sent_count">0</div>
+                            <div class="mg-stat-label" data-en="Active cooldown" data-ru="Текущая пауза">Active cooldown</div>
+                            <div class="mg-stat-val mg-mono" id="nf_cooldown">—</div>
                           </div>
                         </div>
                         <div class="mg-form-grid">
@@ -732,7 +777,7 @@ function initial() {
                           <label for="ntfy_url" data-en="Server URL" data-ru="URL сервера">Server URL</label>
                           <input type="text" id="ntfy_url" class="mg-input" maxlength="512" data-ph-en="https://ntfy.sh" data-ph-ru="https://ntfy.sh" placeholder="https://ntfy.sh" />
                           <label for="ntfy_topic" data-en="Topic" data-ru="Топик">Topic</label>
-                          <input type="text" id="ntfy_topic" class="mg-input" maxlength="128" data-ph-en="my-router-alerts" data-ph-ru="my-router-alerts" placeholder="my-router-alerts" />
+                          <input type="text" id="ntfy_topic" class="mg-input" maxlength="64" data-ph-en="my-router-alerts" data-ph-ru="my-router-alerts" placeholder="my-router-alerts" />
                           <label for="ntfy_token" data-en="Access Token (optional)" data-ru="Токен доступа (опц.)">Access Token (optional)</label>
                           <div class="mg-secret-row">
                             <input type="password" id="ntfy_token" class="mg-input" maxlength="256" autocomplete="new-password" data-ph-en="Optional Bearer token" data-ph-ru="Необязательный Bearer-токен" placeholder="Optional Bearer token" />
@@ -785,7 +830,7 @@ function initial() {
                           <label for="smtp_server" data-en="SMTP Server" data-ru="SMTP-сервер">SMTP Server</label>
                           <input type="text" id="smtp_server" class="mg-input" maxlength="255" data-ph-en="smtp.example.com" data-ph-ru="smtp.example.com" placeholder="smtp.example.com" />
                           <label for="smtp_port" data-en="SMTP Port" data-ru="Порт SMTP">SMTP Port</label>
-                          <input type="number" id="smtp_port" class="mg-input mg-input-sm" min="1" max="65535" value="587" />
+                          <input type="number" id="smtp_port" class="mg-input mg-input-sm" min="1" max="65535" value="465" />
                           <label for="smtp_user" data-en="Username" data-ru="Имя пользователя">Username</label>
                           <input type="text" id="smtp_user" class="mg-input" maxlength="255" autocomplete="off" />
                           <label for="smtp_pass" data-en="Password" data-ru="Пароль">Password</label>
@@ -813,7 +858,7 @@ function initial() {
                           <label class="mg-event-item"><input type="checkbox" id="ev_update_available" /> <span data-en="Update available (update_available)" data-ru="Доступно обновление (update_available)">Update available (update_available)</span></label>
                         </div>
                         <div class="mg-btn-row">
-                          <button type="button" id="nf_save_btn" class="mg-btn mg-btn-primary" data-en="Save Settings" data-ru="Сохранить настройки">Save Settings</button>
+                          <button type="button" id="nf_save_btn" disabled="disabled" class="mg-btn mg-btn-primary" data-en="Save Settings" data-ru="Сохранить настройки">Save Settings</button>
                           <button type="button" id="nf_test_all_btn" class="mg-btn" data-en="Test All Channels" data-ru="Проверить все каналы">Test All Channels</button>
                         </div>
                       </div>

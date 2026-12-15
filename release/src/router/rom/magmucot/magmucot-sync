@@ -16,7 +16,7 @@ DEFAULT_SYNCTHING_PORT=8384
 RCLONE_CFG_DIR="$CFG_DIR/rclone"
 RCLONE_CONF="$RCLONE_CFG_DIR/rclone.conf"
 RCLONE_JOBS="$RCLONE_CFG_DIR/jobs.conf"
-RCLONE_ERRORS="$RCLONE_CFG_DIR/errors.log"
+RCLONE_ERRORS="$RUN_DIR/rclone-errors.log"
 RCLONE_STATUS="$RUN_DIR/rclone-status.json"
 RCLONE_LOG="$RUN_DIR/rclone.log"
 RCLONE_ACTIVE_PID="$RUN_DIR/rclone-active.pid"
@@ -30,28 +30,22 @@ fail() {
 }
 
 json_esc() {
-	printf '%s' "${1:-}" | awk '
+	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
+	printf '%s\n' "${1:-}" | awk '
 	BEGIN {
-		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
-		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
-		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+		slash = sprintf("%c", 92)
+		quote = sprintf("%c", 34)
+		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		esc[slash] = slash slash; esc[quote] = slash quote
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"
 	}
 	{
-		if (NR > 1) printf "\\n"
-		line = $0
-		gsub(/\\/, "\\\\", line)
-		gsub(/"/, "\\\"", line)
-		if (line ~ /[\001-\037]/) {
-			out = ""
-			len = length(line)
-			for (i = 1; i <= len; i++) {
-				c = substr(line, i, 1)
-				if (c in ctrl) out = out ctrl[c]
-				else out = out c
-			}
-			line = out
+		if (NR > 1) printf "%sn", slash
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0,i,1)
+			printf "%s", ((c in esc) ? esc[c] : c)
 		}
-		printf "%s", line
 	}'
 }
 
@@ -413,8 +407,6 @@ record_rclone_status() {
 		> "$RCLONE_STATUS.tmp.$$"
 	mv -f "$RCLONE_STATUS.tmp.$$" "$RCLONE_STATUS"
 	if [ "$rs_st" != "ok" ]; then
-		mkdir -p "$RCLONE_CFG_DIR"
-		chmod 700 "$RCLONE_CFG_DIR"
 		printf '%s [%s] exit=%s %s\n' "$rs_ts" "$rs_id" "$rs_rc" "$rs_err" >> "$RCLONE_ERRORS"
 		trim_file "$RCLONE_ERRORS" "$MAX_ERRORS_LINES"
 	fi
@@ -541,10 +533,20 @@ cmd_rclone_list_remotes() {
 	fi
 	chmod 600 "$RCLONE_CONF"
 	rem_json=$("$rc_bin" listremotes --config "$RCLONE_CONF" 2>/dev/null | awk '
-		function esc(s) {
-			gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\r/, "", s); return s
+		function esc(s,    i, c, out) {
+			out = ""
+			for (i = 1; i <= length(s); i++) {
+				c = substr(s, i, 1)
+				out = out ((c in chars) ? chars[c] : c)
+			}
+			return out
 		}
-		BEGIN { print "["; n = 0 }
+		BEGIN {
+			slash = sprintf("%c",92); quote = sprintf("%c",34)
+			for (i = 1; i < 32; i++) chars[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+			chars[slash] = slash slash; chars[quote] = slash quote; chars["\r"] = ""
+			print "["; n = 0
+		}
 		{
 			sub(/\r$/, "", $0)
 			if ($0 != "") {
@@ -563,10 +565,20 @@ jobs_json() {
 		return 0
 	fi
 	awk -F'|' '
-	function esc(s) {
-		gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\r/, "", s); return s
+	function esc(s,    i, c, out) {
+		out = ""
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			out = out ((c in chars) ? chars[c] : c)
+		}
+		return out
 	}
-	BEGIN { print "["; n = 0 }
+	BEGIN {
+		slash = sprintf("%c",92); quote = sprintf("%c",34)
+		for (i = 1; i < 32; i++) chars[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
+		chars[slash] = slash slash; chars[quote] = slash quote; chars["\r"] = ""
+		print "["; n = 0
+	}
 	NF >= 6 && $1 != "" {
 		if (n > 0) printf ",\n"
 		en = ($6 == "1") ? "true" : "false"
