@@ -83,6 +83,13 @@ if( lacp_support
 
 var jumbo_frame_enable_ori = '<% nvram_get("jumbo_frame_enable"); %>';
 var ctf_disable_force_ori = '<% nvram_get("ctf_disable"); %>';
+var fc_disable_force_ori = '<% nvram_get("fc_disable_force"); %>' == "1" ? "1" : "0";
+var runner_disable_force_ori = '<% nvram_get("runner_disable_force"); %>' == "1" ? "1" : "0";
+var hnd_hwaccel_cpu_model = '<% sysinfo("cpu.model"); %>';
+var hnd_hwaccel_runner_state = '<% sysinfo("hwaccel.runner"); %>';
+var hnd_hwaccel_fc_state = '<% sysinfo("hwaccel.fc"); %>';
+var hnd_qos_enable = '<% nvram_get("qos_enable"); %>';
+var hnd_qos_type = '<% nvram_get("qos_type"); %>';
 var qca_sfe_ori = '<% nvram_get("qca_sfe"); %>';
 var lacp_enabled_ori = '<% nvram_get("lacp_enabled"); %>';
 var wans_lanport = '<% nvram_get("wans_lanport"); %>';
@@ -434,6 +441,24 @@ function initial(){
 		if(hnd_support){
 			document.getElementById("ctf_tr").style.display = "none";
 			document.form.ctf_disable_force.disabled = true;
+			if(sw_mode == "1" || sw_mode == "5"){
+				var hnd_mode = "0";
+				if(fc_disable_force_ori == "1")
+					hnd_mode = "2";
+				else if(runner_disable_force_ori == "1")
+					hnd_mode = "1";
+				document.getElementById("hnd_accel_mode").value = hnd_mode;
+				document.getElementById("hnd_accel_mode").disabled = false;
+				document.form.fc_disable_force.disabled = false;
+				document.form.runner_disable_force.disabled = false;
+				document.getElementById("hnd_accel_tr").style.display = "";
+				var accel_label = (hnd_hwaccel_cpu_model.indexOf("BCM67") != -1) ? "Archer" : "Runner";
+				var desc = accel_label + ": " + hnd_hwaccel_runner_state + " / Flow Cache: " + hnd_hwaccel_fc_state;
+				if(hnd_qos_enable == "1" && hnd_qos_type != "1" && hnd_qos_type != "8"){
+					desc += "<br><span style=\"color:var(--wm-warning, #FFCC00);\"><#HND_Accel_QoS_Note#></span>";
+				}
+				document.getElementById("hndAccelDesc").innerHTML = desc;
+			}
 		}
 		else{
 			if(sw_mode == "1" || sw_mode == "5"){
@@ -484,8 +509,19 @@ function initial(){
 
 function applyRule(){
 	var setting_changed = false;
+	var hnd_accel_changed = false;
+	if(hnd_support && !document.form.fc_disable_force.disabled){
+		var hnd_sel = document.getElementById("hnd_accel_mode").value;
+		var fc_new = (hnd_sel == "2") ? "1" : "0";
+		var runner_new = (hnd_sel == "1" || hnd_sel == "2") ? "1" : "0";
+		document.form.fc_disable_force.value = fc_new;
+		document.form.runner_disable_force.value = runner_new;
+		if(fc_new != fc_disable_force_ori || runner_new != runner_disable_force_ori)
+			hnd_accel_changed = true;
+	}
 	if((jumbo_frame_enable_ori != document.form.jumbo_frame_enable.value)
 	|| (!document.form.ctf_disable_force.disabled && ctf_disable_force_ori != document.form.ctf_disable_force.value)
+	|| hnd_accel_changed
 	|| (!document.form.qca_sfe.disabled && qca_sfe_ori != document.form.qca_sfe.value)
 	|| (lacp_support && (lacp_enabled_ori != document.form.lacp_enabled.value)) ){
 		setting_changed = true
@@ -749,6 +785,8 @@ function get_default_wan_name(){
 <input type="hidden" name="firmver" value="<% nvram_get("firmver"); %>">
 <input type="hidden" name="iptv_port_settings" value="<% nvram_get("iptv_port_settings"); %>" disabled>
 <input type="hidden" name="sfpp_force_on" value="<% nvram_get("sfpp_force_on"); %>" disabled>
+<input type="hidden" name="fc_disable_force" value="<% nvram_get("fc_disable_force"); %>" disabled>
+<input type="hidden" name="runner_disable_force" value="<% nvram_get("runner_disable_force"); %>" disabled>
 <!--===================================Beginning of Auto WAN Detection Confirm===========================================-->
 <div id="autowan_hint_div" style="display: none;">
 	<div style="width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: space-evenly; align-items: center;">
@@ -799,6 +837,19 @@ function get_default_wan_name(){
 														<option class="content_input_fd" value="0" <% nvram_match("jumbo_frame_enable", "0","selected"); %>><#WLANConfig11b_WirelessCtrl_buttonname#></option>
 														<option class="content_input_fd" value="1" <% nvram_match("jumbo_frame_enable", "1","selected"); %>><#WLANConfig11b_WirelessCtrl_button1name#></option>
 													</select>
+												</td>
+											</tr>
+
+											<tr id="hnd_accel_tr" style="display: none;">
+												<th><a class="hintstyle" href="javascript:void(0);" onClick="openHint(29,2);"><#NAT_Acceleration#></a></th>
+												<td>
+													<select id="hnd_accel_mode" class="input_option" disabled>
+														<option class="content_input_fd" value="0"><#HND_Accel_Auto#></option>
+														<option class="content_input_fd" value="1"><#HND_Accel_SW_Only#></option>
+														<option class="content_input_fd" value="2"><#HND_Accel_Disabled#></option>
+													</select>
+													<div id="hndAccelDesc" style="margin-top:4px; line-height:1.4;"></div>
+													<div style="margin-top:4px; font-size:11px; opacity:0.85;"><#HND_Accel_Hint#></div>
 												</td>
 											</tr>
 

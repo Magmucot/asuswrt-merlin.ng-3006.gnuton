@@ -19324,8 +19324,10 @@ void hnd_nat_ac_init(int bootup)
 #endif
 #endif
 
-	if (nvram_match("fc_disable", "1"))
+	if (nvram_match("fc_disable", "1")) {
+		nvram_set_int("runner_disable", 1);
 		fc_fini();
+	}
 	else if (!bootup)
 		fc_init();
 
@@ -19333,21 +19335,26 @@ void hnd_nat_ac_init(int bootup)
 	eval("fc", "config", "--tcp-ack-mflows", nvram_get_int("fc_tcp_ack_mflows_disable_force") ? "0" : "1");
 #endif
 
-	if (nvram_match("runner_disable", "1"))
-#if defined(RTCONFIG_HND_ROUTER_AX_675X)
+	if (nvram_match("runner_disable", "1")) {
+#if defined(RTCONFIG_HND_ROUTER_AX_675X) || defined(BCM6765) || defined(BCM6764) || defined(BCM6766)
 		/* apply archer instead of runner */
 		eval("fc", "config", "--hw-accel", "0");
+		eval("fc", "flush");
 #else
 		eval("runner", "disable");
 #endif
-	else if (!bootup)
-#if defined(RTCONFIG_HND_ROUTER_AX_675X)
+	}
+	else if (!bootup) {
+#if defined(RTCONFIG_HND_ROUTER_AX_675X) || defined(BCM6765) || defined(BCM6764) || defined(BCM6766)
 		/* apply archer instead of runner */
 		eval("fc", "config", "--hw-accel", "1");
+#if defined(RTCONFIG_HND_ROUTER_AX_675X)
 		eval("archerctl", "sysport_tm", "disable");
+#endif
 #else
 		eval("runner", "enable");
 #endif
+	}
 }
 #endif
 
