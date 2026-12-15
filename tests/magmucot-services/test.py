@@ -2,23 +2,21 @@
 """Host-side test suite for Magmucot Service Center scripts and magmucot_cgi.c.
 
 Uses Python standard library only; no router hardware required.
-All filesystem state and mocked router binaries live in isolated temp directories,
-except transient upload test files created strictly inside /tmp/magmucot-upload
-to verify magmucot-svc's real upload cleanup trap (removed on exit).
+Router paths and executables live in isolated temporary directories. The scripts'
+fixed PATH and upload root are mapped to these fixtures. No sockets or real
+package managers, router services or firewall commands are needed.
 """
 from __future__ import annotations
 
-import functools
+import fcntl
 import gzip
 import hashlib
-import http.server
 import io
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -26,16 +24,15 @@ import tarfile
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
+import traceback
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAGMUCOT_DIR = REPO_ROOT / "release/src/router/rom/magmucot"
 CATALOG_SRC = MAGMUCOT_DIR / "catalog.json"
+WEBDAV_SRC = MAGMUCOT_DIR.parent / "dufs/usb-webdav"
 CGI_SRC = REPO_ROOT / "release/src/router/httpd/magmucot_cgi.c"
-WEBDAV_TEST = REPO_ROOT / "tests/usb-webdav/test.py"
-UPLOAD_DIR = Path("/tmp/magmucot-upload")
+FIXTURE_ORIGIN = "http://127.0.0.1:8080/"
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +62,10 @@ def kill_pid_file(pid_file: Path) -> None:
         if not raw.isdigit():
             return
         pid = int(raw)
+        cmdline = Path(f"/proc/{pid}/cmdline")
+        workdir = os.fsencode(pid_file.parent.parent) + b"/"
+        if pid <= 1 or workdir not in cmdline.read_bytes():
+            return
         os.kill(pid, signal.SIGTERM)
         for _ in range(20):
             try:
@@ -72,7 +73,8 @@ def kill_pid_file(pid_file: Path) -> None:
             except ProcessLookupError:
                 return
             time.sleep(0.05)
-        os.kill(pid, signal.SIGKILL)
+        if workdir in cmdline.read_bytes():
+            os.kill(pid, signal.SIGKILL)
     except (OSError, ValueError):
         pass
 
@@ -129,9 +131,9 @@ def make_shell_binary(marker: str, *, exit_code: int | None = None, sleep_sec: i
         body = (
             f"#!/bin/sh\n"
             f"# MARKER={marker}\n"
-            f"trap 'exit 0' TERM INT\n"
-            f"sleep {sleep_sec} &\n"
-            f"wait $!\n"
+            f"sleep {sleep_sec} & child=$!\n"
+            "trap 'kill $child 2>/dev/null || :; exit 0' TERM INT\n"
+            'wait "$child"\n'
         )
     return body.encode("utf-8")
 
@@ -148,46 +150,8 @@ def patch_catalog(base: dict, updates: dict[str, dict]) -> dict:
     return doc
 
 
-class LocalServer:
-    def __init__(self, directory: Path) -> None:
-        self.directory = directory
-        self._httpd: http.server.ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
-        self.port = 0
-
-    def __enter__(self) -> "LocalServer":
-        handler = functools.partial(QuietHandler, directory=str(self.directory))
-        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.port = self._httpd.server_address[1]
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc) -> None:
-        if self._httpd is not None:
-            self._httpd.shutdown()
-            self._httpd.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=3)
-
-    def url(self, rel: str) -> str:
-        return f"http://127.0.0.1:{self.port}/{rel.lstrip('/')}"
-
-
-class QuietHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, format: str, *args) -> None:
-        pass
-
-
-def unused_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def free_mb_tmp() -> int:
-    st = os.statvfs("/tmp")
-    return (st.f_bavail * st.f_frsize) // (1024 * 1024)
+def fixture_url(name: str) -> str:
+    return FIXTURE_ORIGIN + name
 
 
 def run_cmd(
@@ -314,10 +278,51 @@ printf '%s\\n' "$*" >> {str(self.svc_log)!r}
 exit 0
 """,
         )
-        # Put a real symlink to curl in mock_bin only when needed; default uses system curl.
-        self.real_curl = shutil.which("curl")
-        if not self.real_curl:
-            raise RuntimeError("curl is required on host to run this suite")
+        # Override the scripts' fixed firmware PATH, including in child processes.
+        self.search_path = f"{self.mock_bin}:{Path(sys.executable).parent}:/usr/bin:/bin"
+        for name in ("pidof", "logger", "cru", "opkg", "ipset", "iptables", "ip6tables",
+                     "tc", "vnstat", "iperf3", "librespeed-cli", "syncthing", "rclone",
+                     "openssl", "wget"):
+            write_exec(self.mock_bin / name, "#!/bin/sh\nexit 1\n")
+        self.curl_bin = write_exec(self.mock_bin / "curl", f"""#!/usr/bin/env python3
+from pathlib import Path
+import shutil, sys
+args = sys.argv[1:]
+origin = {FIXTURE_ORIGIN!r}
+if "-o" not in args or not args[-1].startswith(origin):
+    sys.exit(7)
+name = args[-1][len(origin):]
+src = Path({str(self.www)!r}) / name
+dst = Path(args[args.index("-o") + 1])
+if not name or Path(name).name != name or not src.is_file() or src.is_symlink():
+    sys.exit(22)
+if Path({str(self.root)!r}) not in dst.resolve().parents:
+    sys.exit(23)
+shutil.copyfile(src, dst)
+""")
+        # A standalone BusyBox shell may prefer its own applets over PATH,
+        # silently bypassing mocks. Check lookup only, before running a helper.
+        # Include commands that individual tests replace later.
+        with tempfile.TemporaryDirectory(dir=tmp) as probe_dir:
+            probe = Path(probe_dir)
+            names = sorted({p.name for p in self.mock_bin.iterdir()} | {"awk", "df", "tar", "unzip"})
+            for name in names:
+                write_exec(probe / name, "#!/bin/sh\nexit 1\n")
+            resolved = assert_ok(run_cmd(
+                ["/bin/sh", "-c", 'for tool do command -v "$tool" || exit 1; done', "mock-check", *names],
+                env={"PATH": f"{probe}:{self.search_path}", "LC_ALL": "C"},
+            ), "mock lookup").splitlines()
+            if resolved != [str(probe / name) for name in names]:
+                raise RuntimeError("/bin/sh bypasses PATH mocks; use a non-standalone host shell")
+
+        self.upload = tmp / "magmucot-upload"
+        self.upload.mkdir(mode=0o700)
+        self.svc_script = self.install_patched_script("magmucot-svc", [
+            ("/tmp/magmucot-upload", str(self.upload)),
+            ("/proc/[0-9]*", str(tmp / "proc/[0-9]*")),
+        ])
+        self.adguard_script = self.install_patched_script("magmucot-adguard")
+        self.threat_script = self.install_patched_script("magmucot-threat")
 
         # Default opkg is absent unless enabled by a test.
         self.opkg_bin = self.opt / "bin" / "opkg"
@@ -383,9 +388,11 @@ sys.exit(0)
         )
 
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        e = os.environ.copy()
-        e.update({
-            "PATH": f"{self.mock_bin}:{os.environ['PATH']}",
+        e = {
+            "PATH": self.search_path,
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root),
+            "LC_ALL": "C",
             "MAGMUCOT_CFG_DIR": str(self.cfg),
             "MAGMUCOT_RUN_DIR": str(self.run),
             "MAGMUCOT_CATALOG": str(self.catalog),
@@ -396,7 +403,7 @@ sys.exit(0)
             "MAGMUCOT_OPT_DIR": str(self.opt),
             "MAGMUCOT_OPKG": str(self.opkg_bin),
             "MAGMUCOT_NVRAM": str(self.nvram_bin),
-            "MAGMUCOT_CURL": self.real_curl,
+            "MAGMUCOT_CURL": str(self.curl_bin),
             "MAGMUCOT_SERVICE": str(self.service_bin),
             "MAGMUCOT_POSTCONF": str(self.postconf),
             "MAGMUCOT_ARCH": "aarch64",
@@ -405,22 +412,21 @@ sys.exit(0)
             "MAGMUCOT_WEBDAV_CFG": str(self.webdav_cfg),
             "MAGMUCOT_WEBDAV_RUN": str(self.webdav_run),
             "MAGMUCOT_TEST_HTTP": "1",
-        })
-        e.pop("GATEWAY_INTERFACE", None)
+        }
         if extra:
             e.update(extra)
         return e
 
     def svc(self, *args: str, extra_env: dict[str, str] | None = None, timeout: int = 25):
         return run_cmd(
-            ["/bin/sh", str(MAGMUCOT_DIR / "magmucot-svc"), *args],
+            ["/bin/sh", str(self.svc_script), *args],
             env=self.env(extra_env),
             timeout=timeout,
         )
 
     def adguard(self, *args: str, stdin: str | None = None, extra_env: dict[str, str] | None = None, timeout: int = 25):
         return run_cmd(
-            ["/bin/sh", str(MAGMUCOT_DIR / "magmucot-adguard"), *args],
+            ["/bin/sh", str(self.adguard_script), *args],
             env=self.env(extra_env),
             stdin=stdin,
             timeout=timeout,
@@ -428,7 +434,7 @@ sys.exit(0)
 
     def threat(self, *args: str, stdin: str | None = None, extra_env: dict[str, str] | None = None, timeout: int = 25):
         return run_cmd(
-            ["/bin/sh", str(MAGMUCOT_DIR / "magmucot-threat"), *args],
+            ["/bin/sh", str(self.threat_script), *args],
             env=self.env(extra_env),
             stdin=stdin,
             timeout=timeout,
@@ -444,7 +450,7 @@ sys.exit(0)
         text = src.read_text(encoding="utf-8")
         old_path = "PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
         assert old_path in text, f"{name}: expected hardcoded PATH line"
-        text = text.replace(old_path, f"PATH={self.mock_bin}:{os.environ['PATH']}", 1)
+        text = text.replace(old_path, f'PATH="{self.search_path}"', 1)
         for old, new in (replacements or []):
             assert old in text, f"{name}: expected pattern {old!r}"
             text = text.replace(old, new)
@@ -457,23 +463,8 @@ def install_mock_builtins(sb: Sandbox) -> None:
         write_exec(sb.bin / name, "#!/bin/sh\necho '{\"ok\":true}'\n")
 
 
-def cleanup_upload_dir(created_dir: bool, files: list[Path]) -> None:
-    for f in files:
-        try:
-            if f.exists() or f.is_symlink():
-                f.unlink()
-        except OSError:
-            pass
-    if created_dir:
-        try:
-            if UPLOAD_DIR.is_dir() and not any(UPLOAD_DIR.iterdir()):
-                UPLOAD_DIR.rmdir()
-        except OSError:
-            pass
-
-
 # ---------------------------------------------------------------------------
-# Test 1: Clean install (tar.gz & zip via local HTTP server, MAGMUCOT_TEST_HTTP)
+# Test 1: Clean install (tar.gz & zip via file-backed curl, MAGMUCOT_TEST_HTTP)
 # ---------------------------------------------------------------------------
 
 def test_01_clean_install_tar_and_zip() -> None:
@@ -490,50 +481,49 @@ def test_01_clean_install_tar_and_zip() -> None:
             ("rclone-v1/rclone", make_shell_binary("rclone-v1"), 0o755),
             ("rclone-v1/README.txt", b"readme", 0o644),
         ])
-        with LocalServer(sb.www) as srv:
-            sb.set_catalog(patch_catalog(load_catalog(), {
-                "adguardhome": {
-                    "version": "v1.0.2",
-                    "download_url": srv.url("AdGuardHome.tar.gz"),
-                    "sha256": agh_sha,
-                    "installed_size": 1024,
-                },
-                "rclone": {
-                    "version": "v1.76.1",
-                    "download_url": srv.url("rclone.zip"),
-                    "sha256": rc_sha,
-                    "installed_size": 1024,
-                },
-            }))
-            # Verify MAGMUCOT_TEST_HTTP=0 refuses plain loopback HTTP.
-            assert_fail(
-                sb.svc("install", "adguardhome", extra_env={"MAGMUCOT_TEST_HTTP": "0"}),
-                "non-https",
-                "MAGMUCOT_TEST_HTTP=0 should reject HTTP",
-            )
-            # Clean tar.gz install (flattened single top-level dir).
-            res = parse_json(assert_ok(sb.svc("install", "adguardhome"), "install adguardhome"), "install agh")
-            assert res["ok"] is True and res["id"] == "adguardhome"
-            agh_bin = sb.usb / "magmucot/pkg/adguardhome/AdGuardHome"
-            assert agh_bin.is_file() and not agh_bin.is_symlink()
-            assert os.access(agh_bin, os.X_OK)
-            assert b"MARKER=agh-v1" in agh_bin.read_bytes()
-            assert (sb.usb / "magmucot/pkg/adguardhome/.version").read_text().strip() == "v1.0.2"
+        sb.set_catalog(patch_catalog(load_catalog(), {
+            "adguardhome": {
+                "version": "v1.0.2",
+                "download_url": fixture_url("AdGuardHome.tar.gz"),
+                "sha256": agh_sha,
+                "installed_size": 1024,
+            },
+            "rclone": {
+                "version": "v1.76.1",
+                "download_url": fixture_url("rclone.zip"),
+                "sha256": rc_sha,
+                "installed_size": 1024,
+            },
+        }))
+        # Verify MAGMUCOT_TEST_HTTP=0 refuses plain loopback HTTP.
+        assert_fail(
+            sb.svc("install", "adguardhome", extra_env={"MAGMUCOT_TEST_HTTP": "0"}),
+            "non-https",
+            "MAGMUCOT_TEST_HTTP=0 should reject HTTP",
+        )
+        # Clean tar.gz install (flattened single top-level dir).
+        res = parse_json(assert_ok(sb.svc("install", "adguardhome"), "install adguardhome"), "install agh")
+        assert res["ok"] is True and res["id"] == "adguardhome"
+        agh_bin = sb.usb / "magmucot/pkg/adguardhome/AdGuardHome"
+        assert agh_bin.is_file() and not agh_bin.is_symlink()
+        assert os.access(agh_bin, os.X_OK)
+        assert b"MARKER=agh-v1" in agh_bin.read_bytes()
+        assert (sb.usb / "magmucot/pkg/adguardhome/.version").read_text().strip() == "v1.0.2"
 
-            # Clean zip install (flattened single top-level dir).
-            res = parse_json(assert_ok(sb.svc("install", "rclone"), "install rclone"), "install rclone")
-            assert res["ok"] is True and res["id"] == "rclone"
-            rc_bin = sb.usb / "magmucot/pkg/rclone/rclone"
-            assert rc_bin.is_file() and not rc_bin.is_symlink()
-            assert os.access(rc_bin, os.X_OK)
-            assert b"MARKER=rclone-v1" in rc_bin.read_bytes()
-            assert (sb.usb / "magmucot/pkg/rclone/.version").read_text().strip() == "v1.76.1"
+        # Clean zip install (flattened single top-level dir).
+        res = parse_json(assert_ok(sb.svc("install", "rclone"), "install rclone"), "install rclone")
+        assert res["ok"] is True and res["id"] == "rclone"
+        rc_bin = sb.usb / "magmucot/pkg/rclone/rclone"
+        assert rc_bin.is_file() and not rc_bin.is_symlink()
+        assert os.access(rc_bin, os.X_OK)
+        assert b"MARKER=rclone-v1" in rc_bin.read_bytes()
+        assert (sb.usb / "magmucot/pkg/rclone/.version").read_text().strip() == "v1.76.1"
 
-            st = parse_json(assert_ok(sb.svc("status-json"), "status-json"), "status-json")
-            assert pkg_by_id(st, "adguardhome")["state"] == "stopped"
-            assert pkg_by_id(st, "adguardhome")["installed"] is True
-            assert pkg_by_id(st, "rclone")["state"] == "installed"
-            assert pkg_by_id(st, "rclone")["installed"] is True
+        st = parse_json(assert_ok(sb.svc("status-json"), "status-json"), "status-json")
+        assert pkg_by_id(st, "adguardhome")["state"] == "stopped"
+        assert pkg_by_id(st, "adguardhome")["installed"] is True
+        assert pkg_by_id(st, "rclone")["state"] == "installed"
+        assert pkg_by_id(st, "rclone")["installed"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -548,59 +538,58 @@ def test_02_03_04_upgrade_remove_reinstall() -> None:
         v1_sha = make_tar_gz(v1, [("AdGuardHome/AdGuardHome", make_shell_binary("agh-v1"), 0o755, "file")])
         v2 = sb.www / "agh-v2.tar.gz"
         v2_sha = make_tar_gz(v2, [("AdGuardHome/AdGuardHome", make_shell_binary("agh-v2"), 0o755, "file")])
-        with LocalServer(sb.www) as srv:
-            # Install v1
-            sb.set_catalog(patch_catalog(load_catalog(), {
-                "adguardhome": {
-                    "version": "v1.0.0",
-                    "download_url": srv.url("agh-v1.tar.gz"),
-                    "sha256": v1_sha,
-                    "installed_size": 1024,
-                },
-            }))
-            assert_ok(sb.svc("install", "adguardhome"), "install v1")
-            user_cfg = sb.cfg / "adguard" / "AdGuardHome.yaml"
-            user_cfg.parent.mkdir(parents=True, exist_ok=True)
-            user_cfg.write_text("# USER_KEEP=yes\n", encoding="utf-8")
-            assert_ok(sb.svc("autostart", "adguardhome", "1"), "enable autostart")
+        # Install v1
+        sb.set_catalog(patch_catalog(load_catalog(), {
+            "adguardhome": {
+                "version": "v1.0.0",
+                "download_url": fixture_url("agh-v1.tar.gz"),
+                "sha256": v1_sha,
+                "installed_size": 1024,
+            },
+        }))
+        assert_ok(sb.svc("install", "adguardhome"), "install v1")
+        user_cfg = sb.cfg / "adguard" / "AdGuardHome.yaml"
+        user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        user_cfg.write_text("# USER_KEEP=yes\n", encoding="utf-8")
+        assert_ok(sb.svc("autostart", "adguardhome", "1"), "enable autostart")
 
-            # Upgrade to v2
-            sb.set_catalog(patch_catalog(load_catalog(), {
-                "adguardhome": {
-                    "version": "v1.0.2",
-                    "download_url": srv.url("agh-v2.tar.gz"),
-                    "sha256": v2_sha,
-                    "installed_size": 1024,
-                },
-            }))
-            st_before = parse_json(assert_ok(sb.svc("status-json"), "status before upgrade"), "status")
-            assert pkg_by_id(st_before, "adguardhome")["update_available"] is True
-            assert pkg_by_id(st_before, "adguardhome")["state"] == "update_available"
+        # Upgrade to v2
+        sb.set_catalog(patch_catalog(load_catalog(), {
+            "adguardhome": {
+                "version": "v1.0.2",
+                "download_url": fixture_url("agh-v2.tar.gz"),
+                "sha256": v2_sha,
+                "installed_size": 1024,
+            },
+        }))
+        st_before = parse_json(assert_ok(sb.svc("status-json"), "status before upgrade"), "status")
+        assert pkg_by_id(st_before, "adguardhome")["update_available"] is True
+        assert pkg_by_id(st_before, "adguardhome")["state"] == "update_available"
 
-            assert_ok(sb.svc("update", "adguardhome"), "upgrade to v2")
-            cur_bin = sb.usb / "magmucot/pkg/adguardhome/AdGuardHome"
-            prev_bin = sb.usb / "magmucot/pkg/adguardhome.prev/AdGuardHome"
-            assert b"MARKER=agh-v2" in cur_bin.read_bytes()
-            assert (sb.usb / "magmucot/pkg/adguardhome/.version").read_text().strip() == "v1.0.2"
-            assert b"MARKER=agh-v1" in prev_bin.read_bytes(), ".prev must save previous binary"
-            assert (sb.usb / "magmucot/pkg/adguardhome.prev/.version").read_text().strip() == "v1.0.0"
-            assert user_cfg.read_text() == "# USER_KEEP=yes\n"
+        assert_ok(sb.svc("update", "adguardhome"), "upgrade to v2")
+        cur_bin = sb.usb / "magmucot/pkg/adguardhome/AdGuardHome"
+        prev_bin = sb.usb / "magmucot/pkg/adguardhome.prev/AdGuardHome"
+        assert b"MARKER=agh-v2" in cur_bin.read_bytes()
+        assert (sb.usb / "magmucot/pkg/adguardhome/.version").read_text().strip() == "v1.0.2"
+        assert b"MARKER=agh-v1" in prev_bin.read_bytes(), ".prev must save previous binary"
+        assert (sb.usb / "magmucot/pkg/adguardhome.prev/.version").read_text().strip() == "v1.0.0"
+        assert user_cfg.read_text() == "# USER_KEEP=yes\n"
 
-            # Remove (user config preserved, autostart cleared, builtin removal blocked)
-            rem = parse_json(assert_ok(sb.svc("remove", "adguardhome"), "remove agh"), "remove")
-            assert rem["ok"] is True and rem["config_preserved"] is True
-            assert not (sb.usb / "magmucot/pkg/adguardhome").exists()
-            assert not (sb.usb / "magmucot/pkg/adguardhome.prev").exists()
-            assert user_cfg.read_text() == "# USER_KEEP=yes\n"
-            st_after_rm = parse_json(assert_ok(sb.svc("status-json"), "status after rm"), "status")
-            assert pkg_by_id(st_after_rm, "adguardhome")["autostart"] is False
-            assert pkg_by_id(st_after_rm, "adguardhome")["installed"] is False
-            assert_fail(sb.svc("remove", "threat-guard"), "built-in", "builtin remove should fail")
+        # Remove (user config preserved, autostart cleared, builtin removal blocked)
+        rem = parse_json(assert_ok(sb.svc("remove", "adguardhome"), "remove agh"), "remove")
+        assert rem["ok"] is True and rem["config_preserved"] is True
+        assert not (sb.usb / "magmucot/pkg/adguardhome").exists()
+        assert not (sb.usb / "magmucot/pkg/adguardhome.prev").exists()
+        assert user_cfg.read_text() == "# USER_KEEP=yes\n"
+        st_after_rm = parse_json(assert_ok(sb.svc("status-json"), "status after rm"), "status")
+        assert pkg_by_id(st_after_rm, "adguardhome")["autostart"] is False
+        assert pkg_by_id(st_after_rm, "adguardhome")["installed"] is False
+        assert_fail(sb.svc("remove", "threat-guard"), "built-in", "builtin remove should fail")
 
-            # Reinstall
-            assert_ok(sb.svc("install", "adguardhome"), "reinstall agh")
-            assert b"MARKER=agh-v2" in cur_bin.read_bytes()
-            assert user_cfg.read_text() == "# USER_KEEP=yes\n"
+        # Reinstall
+        assert_ok(sb.svc("install", "adguardhome"), "reinstall agh")
+        assert b"MARKER=agh-v2" in cur_bin.read_bytes()
+        assert user_cfg.read_text() == "# USER_KEEP=yes\n"
 
 
 # ---------------------------------------------------------------------------
@@ -608,61 +597,52 @@ def test_02_03_04_upgrade_remove_reinstall() -> None:
 # ---------------------------------------------------------------------------
 
 def test_05_offline_install_local_cleanup() -> None:
-    created_dir = False
-    tracked: list[Path] = []
-    if not UPLOAD_DIR.exists():
-        UPLOAD_DIR.mkdir(parents=True, mode=0o700)
-        created_dir = True
-    tag = f"magtest-{os.getpid()}-{int(time.time() * 1000)}"
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            sb = Sandbox(Path(td))
-            ok_file = UPLOAD_DIR / f"{tag}-ok.tar.gz"
-            bad_file = UPLOAD_DIR / f"{tag}-bad.tar.gz"
-            nousb_file = UPLOAD_DIR / f"{tag}-nousb.tar.gz"
-            sym_target = Path(td) / "outside_target.tar.gz"
-            sym_file = UPLOAD_DIR / f"{tag}-sym.tar.gz"
-            outside_keep = Path(td) / "non_upload.tar.gz"
-            tracked.extend([ok_file, bad_file, nousb_file, sym_file])
+    tag = "magtest"
+    with tempfile.TemporaryDirectory() as td:
+        sb = Sandbox(Path(td))
+        ok_file = sb.upload / f"{tag}-ok.tar.gz"
+        bad_file = sb.upload / f"{tag}-bad.tar.gz"
+        nousb_file = sb.upload / f"{tag}-nousb.tar.gz"
+        sym_target = Path(td) / "outside_target.tar.gz"
+        sym_file = sb.upload / f"{tag}-sym.tar.gz"
+        outside_keep = Path(td) / "non_upload.tar.gz"
 
-            ok_sha = make_tar_gz(ok_file, [("AdGuardHome", make_shell_binary("local-ok"), 0o755, "file")])
-            shutil.copyfile(ok_file, outside_keep)
-            shutil.copyfile(ok_file, sym_target)
-            bad_file.write_bytes(b"not-matching-sha256")
-            shutil.copyfile(ok_file, nousb_file)
-            sym_file.symlink_to(sym_target)
+        ok_sha = make_tar_gz(ok_file, [("AdGuardHome", make_shell_binary("local-ok"), 0o755, "file")])
+        shutil.copyfile(ok_file, outside_keep)
+        shutil.copyfile(ok_file, sym_target)
+        bad_file.write_bytes(b"not-matching-sha256")
+        shutil.copyfile(ok_file, nousb_file)
+        sym_file.symlink_to(sym_target)
 
-            sb.set_catalog(patch_catalog(load_catalog(), {
-                "adguardhome": {"version": "v1.0.2", "sha256": ok_sha, "installed_size": 1024},
-            }))
+        sb.set_catalog(patch_catalog(load_catalog(), {
+            "adguardhome": {"version": "v1.0.2", "sha256": ok_sha, "installed_size": 1024},
+        }))
 
-            # Success deletes uploaded temp file.
-            assert_ok(sb.svc("install-local", "adguardhome", str(ok_file)), "install-local ok")
-            assert not ok_file.exists(), "upload temp file must be deleted on success"
-            assert b"MARKER=local-ok" in (sb.usb / "magmucot/pkg/adguardhome/AdGuardHome").read_bytes()
+        # Success deletes uploaded temp file.
+        assert_ok(sb.svc("install-local", "adguardhome", str(ok_file)), "install-local ok")
+        assert not ok_file.exists(), "upload temp file must be deleted on success"
+        assert b"MARKER=local-ok" in (sb.usb / "magmucot/pkg/adguardhome/AdGuardHome").read_bytes()
 
-            # SHA-256 failure deletes uploaded temp file.
-            assert_fail(sb.svc("install-local", "adguardhome", str(bad_file)), "sha-256", "bad local sha")
-            assert not bad_file.exists(), "upload temp file must be deleted on sha failure"
+        # SHA-256 failure deletes uploaded temp file.
+        assert_fail(sb.svc("install-local", "adguardhome", str(bad_file)), "sha-256", "bad local sha")
+        assert not bad_file.exists(), "upload temp file must be deleted on sha failure"
 
-            # Early prereq failure (no USB) deletes uploaded temp file.
-            assert_fail(
-                sb.svc("install-local", "adguardhome", str(nousb_file), extra_env={"MAGMUCOT_USB_ROOT": ""}),
-                "usb",
-                "no-usb local install",
-            )
-            assert not nousb_file.exists(), "upload temp file must be deleted on prereq failure"
+        # Early prereq failure (no USB) deletes uploaded temp file.
+        assert_fail(
+            sb.svc("install-local", "adguardhome", str(nousb_file), extra_env={"MAGMUCOT_USB_ROOT": ""}),
+            "usb",
+            "no-usb local install",
+        )
+        assert not nousb_file.exists(), "upload temp file must be deleted on prereq failure"
 
-            # Symlink upload file rejected and deleted without deleting target.
-            assert_fail(sb.svc("install-local", "adguardhome", str(sym_file)), "invalid", "symlink local install")
-            assert not sym_file.is_symlink() and not sym_file.exists()
-            assert sym_target.exists(), "symlink target outside upload dir must not be deleted"
+        # Symlink upload file rejected and deleted without deleting target.
+        assert_fail(sb.svc("install-local", "adguardhome", str(sym_file)), "invalid", "symlink local install")
+        assert not sym_file.is_symlink() and not sym_file.exists()
+        assert sym_target.exists(), "symlink target outside upload dir must not be deleted"
 
-            # Non-upload-dir file is NOT deleted.
-            assert_ok(sb.svc("install-local", "adguardhome", str(outside_keep)), "install-local outside")
-            assert outside_keep.exists(), "non-upload file should not be deleted"
-    finally:
-        cleanup_upload_dir(created_dir, tracked)
+        # Non-upload-dir file is NOT deleted.
+        assert_ok(sb.svc("install-local", "adguardhome", str(outside_keep)), "install-local outside")
+        assert outside_keep.exists(), "non-upload file should not be deleted"
 
 
 # ---------------------------------------------------------------------------
@@ -696,6 +676,9 @@ def test_06_corrupted_archive_rejection() -> None:
             "rclone": {"version": "v1.76.1", "sha256": sha256_file(corrupt_zip), "installed_size": 1024},
         }))
         assert_fail(sb.svc("install-local", "rclone", str(corrupt_zip)), "corrupt", "corrupt zip")
+        pkg_root = sb.usb / "magmucot/pkg"
+        assert not list(pkg_root.glob("*.new")) and not list(pkg_root.glob("*.extract.*"))
+        assert not list((sb.run / "updating").glob("*"))
 
         # Valid tar.gz missing expected main binary
         nobin = Path(td) / "nobin.tar.gz"
@@ -732,15 +715,26 @@ def test_07_sha256_and_path_traversal() -> None:
         }))
         assert_fail(sb.svc("install-local", "adguardhome", str(other)), "64 hex", "short sha256")
 
+        # These fixtures are for metadata inspection only. Block extraction
+        # even if validation regresses, and verify that no attempt was made.
+        for tool, allowed in (("tar", "-tzf|-tvzf"), ("unzip", "-l|-Z|-Z1")):
+            binary = shutil.which(tool)
+            assert binary
+            write_exec(sb.mock_bin / tool, f"""#!/bin/sh
+case "$1" in
+    {allowed}) exec {binary!r} "$@" ;;
+    *) touch {str(sb.root / "unexpected-extract")!r}; exit 1 ;;
+esac
+""")
         # Tar path traversal variants
         bad_tars = {
             "dotdot": [("../evil", b"x", 0o644, "file"), ("AdGuardHome", b"x", 0o755, "file")],
             "nested_dotdot": [("a/../../evil", b"x", 0o644, "file")],
-            "abs": [("/etc/evil", b"x", 0o644, "file")],
+            "abs": [(str(sb.root / "unexpected-file"), b"x", 0o644, "file")],
             "backslash": [("foo\\bar", b"x", 0o644, "file")],
-            "abs_symlink": [("AdGuardHome", "/etc/passwd", 0o777, "symlink")],
+            "abs_symlink": [("AdGuardHome", str(sb.meminfo), 0o777, "symlink")],
             "rel_symlink": [("evil_link", "../outside", 0o777, "symlink"), ("AdGuardHome", b"x", 0o755, "file")],
-            "hardlink": [("evil_hl", "/etc/passwd", 0o644, "hardlink"), ("AdGuardHome", b"x", 0o755, "file")],
+            "hardlink": [("evil_hl", str(sb.meminfo), 0o644, "hardlink"), ("AdGuardHome", b"x", 0o755, "file")],
         }
         for label, entries in bad_tars.items():
             arc = Path(td) / f"bad_{label}.tar.gz"
@@ -754,7 +748,7 @@ def test_07_sha256_and_path_traversal() -> None:
         bad_zips = {
             "dotdot": ([("../evil", b"x", 0o644), ("rclone", b"x", 0o755)], None),
             "nested_dotdot": ([("a/../../evil", b"x", 0o644)], None),
-            "abs": ([("/tmp/evil", b"x", 0o644)], None),
+            "abs": ([(str(sb.root / "unexpected-file"), b"x", 0o644)], None),
             "backslash": ([("a\\b", b"x", 0o644)], None),
             "symlink": ([("rclone", b"x", 0o755)], [("badlink", "../outside")]),
         }
@@ -769,6 +763,7 @@ def test_07_sha256_and_path_traversal() -> None:
         assert b"MARKER=seed" in (sb.usb / "magmucot/pkg/adguardhome/AdGuardHome").read_bytes()
         assert not (sb.usb / "magmucot/pkg/evil").exists()
         assert not (sb.usb / "magmucot/evil").exists()
+        assert not (sb.root / "unexpected-extract").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -813,6 +808,7 @@ def test_09_missing_usb() -> None:
         assert st["system"]["usb_mounted"] is False
         for pid in ("adguardhome", "librespeed", "syncthing", "rclone", "netbird", "usb-webdav"):
             assert pkg_by_id(st, pid)["state"] == "missing_usb", f"{pid} expected missing_usb"
+        assert pkg_by_id(st, "usb-webdav")["installed"] is True, "built-in WebDAV must stay installed"
         assert pkg_by_id(st, "threat-guard")["state"] != "missing_usb"
         assert pkg_by_id(st, "notify-hub")["state"] != "missing_usb"
         assert_fail(
@@ -881,7 +877,7 @@ def test_12_unreachable_repo() -> None:
         sb.set_catalog(patch_catalog(load_catalog(), {
             "adguardhome": {
                 "version": "v1.0.2",
-                "download_url": f"http://127.0.0.1:{unused_port()}/missing.tar.gz",
+                "download_url": "http://127.0.0.1:8081/missing.tar.gz",
                 "sha256": "a" * 64,
                 "installed_size": 1024,
             },
@@ -966,7 +962,7 @@ def test_15_reboot_lifecycle() -> None:
         sb = Sandbox(Path(td))
         events_log = sb.root / "lifecycle.log"
 
-        def make_helper(helper_name: str, pid_path: Path | None = None, active_flag: Path | None = None) -> None:
+        def make_helper(helper_name: str, active_flag: Path | None = None) -> None:
             if active_flag is not None:
                 body = f"""#!/bin/sh
 cmd="${{1:-}}"
@@ -976,18 +972,6 @@ case "$cmd" in
     stop) rm -f {str(active_flag)!r} ;;
     status-json)
         if [ -f {str(active_flag)!r} ]; then echo '{{"active":true}}'; else echo '{{"active":false}}'; fi ;;
-esac
-exit 0
-"""
-            elif pid_path is not None:
-                body = f"""#!/bin/sh
-cmd="${{1:-}}"
-sub="${{2:-}}"
-printf '%s %s %s\\n' {helper_name!r} "$cmd" "$sub" >> {str(events_log)!r}
-mkdir -p "$(dirname {str(pid_path)!r})"
-case "$cmd" in
-    start) echo $$ > {str(pid_path)!r}; echo 1 > {str(pid_path)!r} ;;
-    stop) : > {str(pid_path)!r} ;;
 esac
 exit 0
 """
@@ -1025,7 +1009,14 @@ esac
             make_helper("magmucot-notify")
             write_exec(
                 sb.bin / "magmucot-sync",
-                f"#!/bin/sh\nprintf 'sync %s\\n' \"$*\" >> {str(events_log)!r}\n",
+                f"""#!/bin/sh
+printf 'sync %s\\n' "$*" >> {str(events_log)!r}
+case "$1" in
+    syncthing-start) echo {sleeper.pid} > {str(sb.run / 'syncthing.pid')!r} ;;
+    syncthing-stop) : > {str(sb.run / 'syncthing.pid')!r} ;;
+    *) exit 1 ;;
+esac
+""",
             )
             # Mark adguardhome binary present on USB; syncthing present too (but autostart=0).
             write_exec(sb.usb / "magmucot/pkg/adguardhome/AdGuardHome", "#!/bin/sh\nexit 0\n")
@@ -1044,7 +1035,13 @@ esac
             assert "magmucot-threat start" in lines
             assert "magmucot-notify start" in lines
             assert lines.index("adguard start") < lines.index("webdav start"), "USB_START_ORDER violated"
-            assert not any("sync start" in ln for ln in lines), "syncthing autostart=0 must not start"
+            assert "sync syncthing-start" not in lines and "sync start syncthing" not in lines
+            assert_ok(sb.svc("autostart", "syncthing", "1"), "autostart syncthing on")
+
+            # The Threat helper exposes stop/start, not a restart command.
+            events_log.write_text("")
+            assert_ok(sb.svc("restart", "threat-guard"), "threat restart")
+            assert events_log.read_text().splitlines() == ["magmucot-threat stop", "magmucot-threat start"]
 
             # unmount wrong path -> no stop
             events_log.write_text("", encoding="utf-8")
@@ -1075,6 +1072,8 @@ esac
             assert "webdav stop" in slines and "adguard stop" in slines
             assert "magmucot-notify stop" in slines
             assert "magmucot-threat stop" in slines
+            assert "sync syncthing-start" in mlines
+            assert "sync syncthing-stop" in slines
         finally:
             sleeper.terminate()
             sleeper.wait(timeout=3)
@@ -1116,7 +1115,17 @@ sys.exit(0)
         r0 = parse_json(assert_ok(run_notify("event", "wan_up", "WAN back"), "disabled wan_up"), "r0")
         assert r0 == {"sent": 0, "suppressed": True, "reason": "disabled", "errors": []}
         assert not curl_log.exists() and not logger_log.exists()
-        assert_fail(run_notify("test", "all"), "disabled", "test all when disabled")
+        for channel in ("all", "webhook"):
+            legacy = parse_json(assert_ok(run_notify("test", channel), f"disabled legacy {channel}"))
+            strict = run_notify("test-job", channel)
+            assert_fail(strict, "disabled", f"disabled job {channel}")
+            assert parse_json(strict.stdout) == legacy
+            assert legacy["sent"] == 0 and legacy["channel"] == channel and "disabled" in legacy["errors"]
+        assert not curl_log.exists() and not logger_log.exists()
+        for verb in ("start", "restart", "stop"):
+            assert_ok(run_notify(verb), f"notify lifecycle {verb}")
+        assert not curl_log.exists()
+        assert parse_json(assert_ok(run_notify("get-config")))["enabled"] is False
 
         # Reject public plaintext HTTP and shell metacharacters.
         assert_fail(
@@ -1207,9 +1216,17 @@ sys.exit(0)
         assert ev_dn["sent"] == 5 and ev_dn["suppressed"] is False
         assert len(curl_log.read_text().splitlines()) == 8
 
-        # Secret redaction in logs (and on curl failure).
+        # Legacy synchronous callers receive delivery errors as JSON, but
+        # detached jobs must additionally signal zero/partial delivery via rc.
+        success = parse_json(assert_ok(run_notify("test-job", "webhook")))
+        assert success == {"sent": 1, "errors": [], "channel": "webhook"}
         curl_fail_flag.write_text("1", encoding="utf-8")
-        run_notify("test", "webhook")
+        for channel, expected_sent in (("webhook", 0), ("all", 1)):
+            legacy = parse_json(assert_ok(run_notify("test", channel), "legacy JSON response"))
+            strict = run_notify("test-job", channel)
+            assert_fail(strict, ctx=f"failed {channel} test job")
+            assert parse_json(strict.stdout) == legacy
+            assert legacy["sent"] == expected_sent and legacy["errors"] and legacy["channel"] == channel
         logs_out = assert_ok(run_notify("logs"), "notify logs")
         for val in (*secrets.values(), "TOK_INLINE"):
             assert val not in logs_out, f"secret leaked in notify logs: {val}"
@@ -1218,6 +1235,19 @@ sys.exit(0)
 # ---------------------------------------------------------------------------
 # Test 17: Concurrent status-json + async max-5 job pruning + log 200-line cap
 # ---------------------------------------------------------------------------
+
+def wait_job(sb: Sandbox, job_id: str) -> dict:
+    deadline = time.monotonic() + 8
+    while True:
+        job = parse_json(assert_ok(sb.svc("job-status", job_id), f"poll {job_id}"))
+        assert job["ok"] and job["job_id"] == job_id
+        if job["state"] in ("ok", "error"):
+            assert job["finished"] >= job["started"] > 0, job
+            assert (job["state"] == "ok") == (job["exit_code"] == 0), job
+            return job
+        assert job["state"] == "running" and time.monotonic() < deadline, job
+        time.sleep(0.05)
+
 
 def test_17_concurrency_job_pruning_log_cap() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -1246,13 +1276,8 @@ def test_17_concurrency_job_pruning_log_cap() -> None:
             t.join(timeout=15)
         assert not errors, f"concurrent status-json errors: {errors}"
 
-        # Wait for first job to finish.
-        for _ in range(30):
-            js = parse_json(assert_ok(sb.svc("job-status", a0["job_id"]), "job-status"), "js")
-            if js["state"] != "running":
-                break
-            time.sleep(0.1)
-        assert js["state"] == "ok", f"unexpected job state: {js}"
+        assert all(not thread.is_alive() for thread in threads)
+        assert wait_job(sb, a0["job_id"])["state"] == "ok"
 
         # Launch 7 sequential async jobs -> verify max 5 jobs retained.
         write_exec(sb.bin / "magmucot-notify", "#!/bin/sh\necho '{\"ok\":true}'\n")
@@ -1260,15 +1285,11 @@ def test_17_concurrency_job_pruning_log_cap() -> None:
         for i in range(6):
             aj = parse_json(assert_ok(sb.svc("async", "start", "notify-hub"), f"async {i + 1}"), "aj")
             jids.append(aj["job_id"])
-            time.sleep(0.05)
-        # Wait for last job to finish.
-        for _ in range(30):
-            js = parse_json(assert_ok(sb.svc("job-status", jids[-1]), "job-status last"), "js_last")
-            if js["state"] != "running":
-                break
-            time.sleep(0.1)
-        status_files = sorted((sb.run / "jobs").glob("*.status"))
-        assert len(status_files) <= 5, f"expected <= 5 job status files, got {len(status_files)}"
+            assert wait_job(sb, aj["job_id"])["state"] == "ok"
+        assert len(set(jids)) == 7
+        status_ids = {f.stem for f in (sb.run / "jobs").glob("*.status")}
+        log_ids = {f.stem for f in (sb.run / "jobs").glob("*.log")}
+        assert status_ids == log_ids == set(jids[-5:]), (status_ids, log_ids, jids)
 
         # Log 200-line cap & secret redaction in magmucot-svc logs.
         agh_log = sb.run / "adguard.log"
@@ -1559,7 +1580,7 @@ sys.exit(0)
             "240.0.0.0/4 ; reserved\n"
             "1.0.0.0/7 ; too broad\n"
             "999.1.1.1 ; invalid\n"
-            "1.2.3.4; rm -rf /\n",  # ';' comment stripped -> wait: 1.2.3.4 IS valid IP after stripping ; comment!
+            "1.2.3.4; a benign comment\n",  # ';' comment stripped -> wait: 1.2.3.4 IS valid IP after stripping ; comment!
             encoding="utf-8",
         )
         v6_feed = sb.www / "dropv6.txt"
@@ -1578,79 +1599,78 @@ sys.exit(0)
             encoding="utf-8",
         )
 
-        with LocalServer(sb.www) as srv:
-            t_env = {
-                "MAGMUCOT_IPSET": str(mock_ipset),
-                "MAGMUCOT_IPTABLES": str(mock_ipt4),
-                "MAGMUCOT_IP6TABLES": str(mock_ipt6),
-                "MAGMUCOT_SPAMHAUS_V4_URL": srv.url("drop.txt"),
-                "MAGMUCOT_SPAMHAUS_V6_URL": srv.url("dropv6.txt"),
-            }
-            # Defaults check: maxelem 16384 / 4096.
-            gcfg = parse_json(assert_ok(sb.threat("get-config", extra_env=t_env), "threat get-config"), "gcfg")
-            assert gcfg["maxelem4"] == 16384 and gcfg["maxelem6"] == 4096
-            assert gcfg["enabled"] is False and gcfg["spamhaus_drop"] is True
+        t_env = {
+            "MAGMUCOT_IPSET": str(mock_ipset),
+            "MAGMUCOT_IPTABLES": str(mock_ipt4),
+            "MAGMUCOT_IP6TABLES": str(mock_ipt6),
+            "MAGMUCOT_SPAMHAUS_V4_URL": fixture_url("drop.txt"),
+            "MAGMUCOT_SPAMHAUS_V6_URL": fixture_url("dropv6.txt"),
+        }
+        # Defaults check: maxelem 16384 / 4096.
+        gcfg = parse_json(assert_ok(sb.threat("get-config", extra_env=t_env), "threat get-config"), "gcfg")
+        assert gcfg["maxelem4"] == 16384 and gcfg["maxelem6"] == 4096
+        assert gcfg["enabled"] is False and gcfg["spamhaus_drop"] is True
 
-            # Reject non-HTTPS when MAGMUCOT_TEST_HTTP=0.
-            assert_fail(
-                sb.threat("update", extra_env={**t_env, "MAGMUCOT_TEST_HTTP": "0"}),
-                "validation failed",
-                "threat non-https reject",
-            )
+        # Reject non-HTTPS when MAGMUCOT_TEST_HTTP=0.
+        assert_fail(
+            sb.threat("update", extra_env={**t_env, "MAGMUCOT_TEST_HTTP": "0"}),
+            "validation failed",
+            "threat non-https reject",
+        )
 
-            # Valid update with atomic swap & .txt.gz persistence.
-            upd = parse_json(assert_ok(sb.threat("update", extra_env=t_env), "threat update"), "upd")
-            assert upd["ok"] is True and upd["entries_v4"] == 6 and upd["entries_v6"] == 2, upd
+        # Valid update with atomic swap & .txt.gz persistence.
+        upd = parse_json(assert_ok(sb.threat("update", extra_env=t_env), "threat update"), "upd")
+        assert upd["ok"] is True and upd["entries_v4"] == 6 and upd["entries_v6"] == 2, upd
 
-            recs = [json.loads(line) for line in ipset_log.read_text().splitlines()]
-            argvs = [r["argv"] for r in recs]
-            assert ["create", "magmucot_threat4", "hash:net", "family", "inet", "maxelem", "16384", "-exist"] in argvs
-            assert ["create", "magmucot_threat6", "hash:net", "family", "inet6", "maxelem", "4096", "-exist"] in argvs
-            assert ["swap", "magmucot_threat4_tmp", "magmucot_threat4"] in argvs
-            assert ["destroy", "magmucot_threat4_tmp"] in argvs
-            assert ["swap", "magmucot_threat6_tmp", "magmucot_threat6"] in argvs
+        recs = [json.loads(line) for line in ipset_log.read_text().splitlines()]
+        argvs = [r["argv"] for r in recs]
+        assert ["create", "magmucot_threat4", "hash:net", "family", "inet", "maxelem", "16384", "-exist"] in argvs
+        assert ["create", "magmucot_threat6", "hash:net", "family", "inet6", "maxelem", "4096", "-exist"] in argvs
+        assert ["swap", "magmucot_threat4_tmp", "magmucot_threat4"] in argvs
+        assert ["destroy", "magmucot_threat4_tmp"] in argvs
+        assert ["swap", "magmucot_threat6_tmp", "magmucot_threat6"] in argvs
 
-            good4_gz = sb.cfg / "threat/last_good_v4.txt.gz"
-            good6_gz = sb.cfg / "threat/last_good_v6.txt.gz"
-            assert good4_gz.is_file() and good6_gz.is_file()
-            saved4 = set(gzip.decompress(good4_gz.read_bytes()).decode().splitlines())
-            assert saved4 == {
-                "1.2.3.4/32",
-                "45.83.220.0/24",
-                "91.240.118.0/24",
-                "185.220.101.0/24",
-                "192.0.2.0/24",
-                "203.0.113.0/24",
-            }, f"unexpected v4 filtered set: {saved4}"
-            saved6 = set(gzip.decompress(good6_gz.read_bytes()).decode().splitlines())
-            assert saved6 == {"2001:4860::/32", "2606:4700::/32"}, f"unexpected v6 filtered set: {saved6}"
+        good4_gz = sb.cfg / "threat/last_good_v4.txt.gz"
+        good6_gz = sb.cfg / "threat/last_good_v6.txt.gz"
+        assert good4_gz.is_file() and good6_gz.is_file()
+        saved4 = set(gzip.decompress(good4_gz.read_bytes()).decode().splitlines())
+        assert saved4 == {
+            "1.2.3.4/32",
+            "45.83.220.0/24",
+            "91.240.118.0/24",
+            "185.220.101.0/24",
+            "192.0.2.0/24",
+            "203.0.113.0/24",
+        }, f"unexpected v4 filtered set: {saved4}"
+        saved6 = set(gzip.decompress(good6_gz.read_bytes()).decode().splitlines())
+        assert saved6 == {"2001:4860::/32", "2606:4700::/32"}, f"unexpected v6 filtered set: {saved6}"
 
-            # Enable installs chain & jumps in both iptables and ip6tables.
-            st_en = parse_json(assert_ok(sb.threat("enable", extra_env=t_env), "threat enable"), "st_en")
-            assert st_en["enabled"] is True and st_en["active"] is True
-            i4 = ipt4_log.read_text()
-            i6 = ipt6_log.read_text()
-            assert "-I INPUT 1 -j MAGMUCOT_THREAT" in i4
-            assert "-I FORWARD 1 -j MAGMUCOT_THREAT" in i4
-            assert "-A MAGMUCOT_THREAT -i lo -j RETURN" in i4
-            assert "-I INPUT 1 -j MAGMUCOT_THREAT" in i6
+        # Enable installs chain & jumps in both iptables and ip6tables.
+        st_en = parse_json(assert_ok(sb.threat("enable", extra_env=t_env), "threat enable"), "st_en")
+        assert st_en["enabled"] is True and st_en["active"] is True
+        i4 = ipt4_log.read_text()
+        i6 = ipt6_log.read_text()
+        assert "-I INPUT 1 -j MAGMUCOT_THREAT" in i4
+        assert "-I FORWARD 1 -j MAGMUCOT_THREAT" in i4
+        assert "-A MAGMUCOT_THREAT -i lo -j RETURN" in i4
+        assert "-I INPUT 1 -j MAGMUCOT_THREAT" in i6
 
-            # Corrupt feed (< 5 valid v4 entries for Spamhaus) triggers rollback to last_good_v4.txt.gz.
-            ipset_log.write_text("", encoding="utf-8")
-            v4_feed.write_text("garbage\n203.0.113.0/24\n", encoding="utf-8")
-            bad_out = assert_fail(sb.threat("update", extra_env=t_env), "validation failed", "corrupt feed")
-            bad_j = parse_json(bad_out.splitlines()[0], "corrupt json")
-            assert bad_j["ok"] is False and bad_j["entries_v4"] == 6
-            assert set(gzip.decompress(good4_gz.read_bytes()).decode().splitlines()) == saved4
-            rb_recs = [json.loads(line) for line in ipset_log.read_text().splitlines()]
-            assert any(r["argv"] == ["swap", "magmucot_threat4_tmp", "magmucot_threat4"] for r in rb_recs)
-            restore_in = "".join(r["stdin"] for r in rb_recs if r["argv"][:1] == ["restore"])
-            assert "203.0.113.0/24" in restore_in and "45.83.220.0/24" in restore_in
+        # Corrupt feed (< 5 valid v4 entries for Spamhaus) triggers rollback to last_good_v4.txt.gz.
+        ipset_log.write_text("", encoding="utf-8")
+        v4_feed.write_text("garbage\n203.0.113.0/24\n", encoding="utf-8")
+        bad_out = assert_fail(sb.threat("update", extra_env=t_env), "validation failed", "corrupt feed")
+        bad_j = parse_json(bad_out.splitlines()[0], "corrupt json")
+        assert bad_j["ok"] is False and bad_j["entries_v4"] == 6
+        assert set(gzip.decompress(good4_gz.read_bytes()).decode().splitlines()) == saved4
+        rb_recs = [json.loads(line) for line in ipset_log.read_text().splitlines()]
+        assert any(r["argv"] == ["swap", "magmucot_threat4_tmp", "magmucot_threat4"] for r in rb_recs)
+        restore_in = "".join(r["stdin"] for r in rb_recs if r["argv"][:1] == ["restore"])
+        assert "203.0.113.0/24" in restore_in and "45.83.220.0/24" in restore_in
 
-            # Disable removes chain.
-            st_dis = parse_json(assert_ok(sb.threat("disable", extra_env=t_env), "threat disable"), "st_dis")
-            assert st_dis["enabled"] is False and st_dis["active"] is False
-            assert "-X MAGMUCOT_THREAT" in ipt4_log.read_text()
+        # Disable removes chain.
+        st_dis = parse_json(assert_ok(sb.threat("disable", extra_env=t_env), "threat disable"), "st_dis")
+        assert st_dis["enabled"] is False and st_dis["active"] is False
+        assert "-X MAGMUCOT_THREAT" in ipt4_log.read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -1661,6 +1681,16 @@ def test_21_speedtest_sync_stats() -> None:
     with tempfile.TemporaryDirectory() as td:
         sb = Sandbox(Path(td))
         sb.update_nvram({"lan_ipaddr": "192.168.50.1", "wan0_ifname": "eth0", "fc_disable": "0", "runner_disable": "0"})
+        proc = sb.root / "proc"
+        (proc / "net").mkdir(parents=True)
+        (proc / "net/dev").write_text("Inter-| Receive | Transmit\n face | bytes | bytes\n"
+                                     " eth0: 1234 8 0 0 0 0 0 0 5678 9 0 0 0 0 0 0\n")
+        (proc / "net/arp").write_text("IP address HW type Flags HW address Mask Device\n"
+                                     "192.168.50.10 0x1 0x2 02:00:00:00:00:01 * br0\n")
+        (proc / "stat").write_text("cpu 10 5 10 100 0 0 0 0 0 0\ncpu0 10 5 10 100 0 0 0 0 0 0\n")
+        (proc / "uptime").write_text("1000.20 422.05\n")
+        (proc / "loadavg").write_text("0.12 0.13 0.15 1/100 100\n")
+        shutil.copyfile(sb.meminfo, proc / "meminfo")
         mnt_root = sb.root / "mnt"
         usb_vol = mnt_root / "USB"
         (usb_vol / "docs").mkdir(parents=True, exist_ok=True)
@@ -1672,9 +1702,9 @@ def test_21_speedtest_sync_stats() -> None:
             sb.mock_bin / "iperf3",
             """#!/bin/sh
 if [ "$1" = "-s" ]; then
-    trap 'exit 0' TERM INT
-    sleep 30 &
-    wait $!
+    sleep 30 & child=$!
+    trap 'kill "$child" 2>/dev/null || :; exit 0' TERM INT
+    wait "$child"
     exit 0
 fi
 cat <<'EOF'
@@ -1696,8 +1726,9 @@ EOF
 """,
         )
         speedtest = sb.install_patched_script("magmucot-speedtest", [
+            ("/proc/net/dev", str(proc / "net/dev")),
             ("/proc/mounts", str(sb.mounts)),
-            ("/tmp/mnt", str(mnt_root)),
+            (r"\/tmp\/mnt", str(mnt_root).replace("/", r"\/")),
             ("/opt/bin/librespeed-cli", str(sb.root / "no-ls")),
             ("/usr/sbin/iperf3", str(mock_iperf)),
             ("/usr/bin/iperf3", str(sb.root / "no-ipf1")),
@@ -1758,9 +1789,9 @@ EOF
             usb_vol / "magmucot/pkg/syncthing/syncthing",
             f"""#!/bin/sh
 printf '%s\\n' "$*" > {str(st_args_log)!r}
-trap 'exit 0' TERM INT
-sleep 30 &
-wait $!
+sleep 30 & child=$!
+trap 'kill "$child" 2>/dev/null || :; exit 0' TERM INT
+wait "$child"
 """,
         )
         rc_args_log = sb.root / "rclone.args"
@@ -1776,18 +1807,22 @@ exit 0
 """,
         )
         sync = sb.install_patched_script("magmucot-sync", [
-            ("/proc/mounts", str(sb.mounts)),
             ("/tmp/mnt", str(mnt_root)),
+            ("/proc/mounts", str(sb.mounts)),
+            (r"\/tmp\/mnt", str(mnt_root).replace("/", r"\/")),
             ("/opt/bin/syncthing", str(sb.root / "no-st")),
             ("/opt/bin/rclone", str(sb.root / "no-rc")),
         ])
         try:
-            # USB-only Syncthing DB guard.
+            # USB discovery also checks the mount table when the override is empty.
+            mounted = sb.mounts.read_text()
+            sb.mounts.write_text("")
             assert_fail(
                 run_cmd(["/bin/sh", str(sync), "syncthing-start"], env=sb.env({"MAGMUCOT_USB_ROOT": ""})),
                 "usb storage must be mounted",
                 "syncthing without usb",
             )
+            sb.mounts.write_text(mounted)
             ss = parse_json(assert_ok(run_cmd(["/bin/sh", str(sync), "syncthing-start"], env=st_env), "syncthing-start"), "ss")
             assert ss["running"] is True and ss["home"] == f"{usb_vol}/magmucot/data/syncthing"
             st_args = st_args_log.read_text()
@@ -1817,6 +1852,12 @@ exit 0
             assert rems["remotes"] == ["gdrive:"]
             rr = parse_json(assert_ok(run_cmd(["/bin/sh", str(sync), "rclone-run", "job1"], env=st_env), "rclone-run"), "rr")
             assert rr["ok"] is True
+            sync_st = parse_json(assert_ok(run_cmd(["/bin/sh", str(sync), "status-json"], env=st_env)))
+            jobs = sync_st["rclone"]["jobs"]
+            assert len(jobs) == 1 and jobs[0]["id"] == "job1" and jobs[0]["enabled"] is True
+            assert jobs[0]["bwlimit_kbps"] == 512 and jobs[0]["schedule_cron"] == "0 3 * * *"
+            last = sync_st["rclone"]["last_status"]
+            assert last["job_id"] == "job1" and last["status"] == "ok" and last["exit_code"] == 0
             r_args = rc_args_log.read_text()
             assert "--bwlimit 512k" in r_args and f"-- {usb_vol}/docs gdrive:backup" in r_args
 
@@ -1866,18 +1907,24 @@ EOF
         cake_st.write_text("active", encoding="utf-8")
         stats = sb.install_patched_script("magmucot-stats", [
             ("/proc/mounts", str(sb.mounts)),
-            ("/tmp/mnt", str(mnt_root)),
+            (r"\/tmp\/mnt", str(mnt_root).replace("/", r"\/")),
+            ("/sys/", f"{sb.root}/sys/"),
+            ("/proc/", f"{proc}/"),
             ("/var/run/cake-qos.status", str(cake_st)),
             ("/bin/fc", str(sb.root / "no-fc")),
         ])
         si1 = parse_json(assert_ok(run_cmd(["/bin/sh", str(stats), "sysinfo-json"], env=st_env), "sysinfo 1"), "si1")
         assert si1["cpu"]["sampled"] is False and si1["memory"]["total_kb"] > 0
+        (proc / "stat").write_text("cpu 20 5 10 130 0 0 0 0 0 0\ncpu0 20 5 10 130 0 0 0 0 0 0\n")
         si2 = parse_json(assert_ok(run_cmd(["/bin/sh", str(stats), "sysinfo-json"], env=st_env), "sysinfo 2"), "si2")
         assert si2["cpu"]["sampled"] is True
 
         tr = parse_json(assert_ok(run_cmd(["/bin/sh", str(stats), "traffic-json"], env=st_env), "traffic-json"), "tr")
         assert tr["hw_accel_caveat"] is True and tr["vnstat_installed"] is True
         assert tr["vnstat"]["vnstatversion"] == "2.13"
+        assert tr["arp"]["count"] == 1 and tr["arp"]["devices"][0]["ip"] == "192.168.50.10"
+        wan = next(iface for iface in tr["interfaces"] if iface["role"] == "wan")
+        assert wan["name"] == "eth0" and (wan["rx_bytes"], wan["tx_bytes"]) == (1234, 5678)
 
         qos = parse_json(assert_ok(run_cmd(["/bin/sh", str(stats), "qos-json"], env=st_env), "qos-json"), "qos")
         assert qos["wan_if"] == "eth0" and qos["cake_status"] == "active"
@@ -1905,7 +1952,44 @@ C_HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 
+#include <unistd.h>
+
+/* Exercise the complete CGI validation / pipe path without executing a helper. */
+static int test_access(const char *file, int mode)
+{
+    return mode == X_OK && strncmp(file, "/usr/sbin/", 10) == 0 ? 0 : -1;
+}
+
+static int test_execve(const char *path, char *const argv[], char *const envp[])
+{
+    int i;
+    (void)envp;
+    if (strcmp(path, argv[0]) != 0)
+        _exit(126);
+    for (i = 0; argv[i]; ++i)
+        dprintf(STDOUT_FILENO, "%s%s", i ? " " : "", argv[i]);
+    _exit(0);
+}
+
+/* Some host libcs lack the firmware's strlcpy. */
+static size_t test_strlcpy(char *dst, const char *src, size_t size)
+{
+    size_t len = strlen(src);
+    if (size) {
+        size_t copied = len < size - 1 ? len : size - 1;
+        memcpy(dst, src, copied);
+        dst[copied] = '\0';
+    }
+    return len;
+}
+
+#define strlcpy test_strlcpy
+#define access test_access
+#define execve test_execve
 #include "magmucot_cgi.c"
+#undef execve
+#undef access
+#undef strlcpy
 
 static int checks = 0;
 
@@ -1964,7 +2048,9 @@ int main(void)
         "sync_set_port", "sync_add_job", "sync_del_job", "sync_run_job",
         "notify_set_config", "notify_test", "webdav_enable", "webdav_disable",
         "webdav_start", "webdav_stop", "webdav_regen_cert",
-        "webdav_set_config", "webdav_add_user", "webdav_del_user", NULL
+        "webdav_set_config", "webdav_add_user", "webdav_del_user",
+        "threat_update_start", "notify_test_start", "sync_run_job_start",
+        "speed_iperf_client_start", NULL
     };
 
     /* 1. mag_valid_pkg_id */
@@ -2080,7 +2166,9 @@ int main(void)
     CHECK(mag_valid_config_text("", 64) == 1);
     CHECK(mag_valid_config_text("bad\x01text", 64) == 0);
     CHECK(mag_valid_config_text("bad\x7ftext", 64) == 0);
-    CHECK(mag_valid_config_text("12345", 5) == 0);
+    /* maxlen excludes the trailing NUL (the payload buffer reserves +1). */
+    CHECK(mag_valid_config_text("12345", 5) == 1);
+    CHECK(mag_valid_config_text("123456", 5) == 0);
     CHECK(mag_valid_config_text(NULL, 64) == 0);
 
     /* 10. mag_valid_upload_ext */
@@ -2162,6 +2250,26 @@ int main(void)
     call_api("/magmucot_api.cgi?action=job_status&job_id=..%2Fx", NULL, buf, sizeof(buf));
     CHECK(strstr(buf, "invalid job_id") != NULL);
 
+    /* The helper stub returns the exact argv it received from the real dispatcher. */
+    call_api("/magmucot_api.cgi", "action=threat_update_start", buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-svc async threat-update"));
+    call_api("/magmucot_api.cgi", "action=notify_test_start&channel=all", buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-svc async notify-test all"));
+    call_api("/magmucot_api.cgi", "action=sync_run_job_start&id=Job_1", buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-svc async rclone-run Job_1"));
+    call_api("/magmucot_api.cgi", "action=speed_iperf_client_start&target=192.168.50.10&port=5201&duration=5", buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-svc async iperf-client 192.168.50.10 5201 5"));
+    call_api("/magmucot_api.cgi?action=job_status&job_id=threat-update-threat-guard-1700000000-1222", NULL, buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-svc job-status threat-update-threat-guard-1700000000-1222"));
+    call_api("/magmucot_api.cgi?action=sync_logs&target=errors", NULL, buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-sync logs errors"));
+    call_api("/magmucot_api.cgi?action=stats_export&format=csv", NULL, buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-stats export csv"));
+    CHECK(!strncmp(magmucot_api_mime_type(), "text/csv", 8));
+    call_api("/magmucot_api.cgi?action=status", NULL, buf, sizeof(buf));
+    CHECK(!strcmp(buf, "/usr/sbin/magmucot-svc status-json"));
+    CHECK(!strncmp(magmucot_api_mime_type(), "application/json", 16));
+
     printf("C_HARNESS_OK checks=%d\n", checks);
     return 0;
 }
@@ -2178,10 +2286,12 @@ def test_22_c_cgi_validators() -> None:
         inc.mkdir()
         (inc / "httpd.h").write_text("#ifndef STUB_HTTPD_H\n#define STUB_HTTPD_H\n#endif\n", encoding="utf-8")
         (inc / "shared.h").write_text(
-            "#ifndef STUB_SHARED_H\n#define STUB_SHARED_H\n#include <stddef.h>\n"
-            "size_t strlcpy(char *dst, const char *src, size_t size);\n#endif\n",
+            "#ifndef STUB_SHARED_H\n#define STUB_SHARED_H\n#endif\n",
             encoding="utf-8",
         )
+        # Quoted firmware includes must not resolve against the source tree.
+        shutil.copyfile(CGI_SRC, d / CGI_SRC.name)
+        (inc / "json.h").write_text("/* no JSON library required */\n")
         harness = d / "harness.c"
         harness.write_text(C_HARNESS, encoding="utf-8")
         out_bin = d / "harness"
@@ -2194,7 +2304,6 @@ def test_22_c_cgi_validators() -> None:
             "-Wextra",
             "-Werror",
             f"-I{inc}",
-            f"-I{CGI_SRC.parent}",
             str(harness),
             "-o",
             str(out_bin),
@@ -2202,6 +2311,177 @@ def test_22_c_cgi_validators() -> None:
         assert_ok(run_cmd(compile_cmd, env=os.environ.copy()), "compile C harness")
         out = assert_ok(run_cmd([str(out_bin)], env=os.environ.copy()), "run C harness")
         assert "C_HARNESS_OK" in out, out
+        print(out.strip())
+
+
+# ---------------------------------------------------------------------------
+# Test 23: asynchronous helper jobs and bounded lifecycle locks
+# ---------------------------------------------------------------------------
+
+def test_23_helper_routing_and_results() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        sb = Sandbox(Path(td))
+        calls = sb.root / "calls"
+        cases = [
+            (("threat-update",), "magmucot-threat", ("update",)),
+            (("notify-test", "all"), "magmucot-notify", ("test-job", "all")),
+            (("rclone-run", "Job_1"), "magmucot-sync", ("rclone-run", "Job_1")),
+            (("iperf-client", "192.168.50.10", "5201", "5"), "magmucot-speedtest",
+             ("iperf-client", "192.168.50.10", "5201", "5")),
+        ]
+        for request, helper, expected in cases:
+            write_exec(sb.bin / helper, f"""#!/bin/sh
+printf '%s\\n' "$@" > {str(calls)!r}
+echo '{{"ok":true,"sent":1,"errors":[]}}'
+exit 0
+""")
+            reply = parse_json(assert_ok(sb.svc("async", *request), request[0]))
+            assert reply["ok"] is True
+            result = wait_job(sb, reply["job_id"])
+            assert result["action"] == request[0] and result["state"] == "ok", result
+            assert calls.read_text().splitlines() == list(expected)
+            calls.unlink()
+            assert parse_json(result["log"])["ok"] is True
+
+        # Return a failure from the real notification entrypoint's disabled state.
+        notify = sb.install_patched_script("magmucot-notify")
+        shutil.copy2(notify, sb.bin / "magmucot-notify")
+        reply = parse_json(assert_ok(sb.svc("async", "notify-test", "webhook")))
+        result = wait_job(sb, reply["job_id"])
+        assert result["state"] == "error" and "disabled" in result["log"].lower(), result
+        assert not calls.exists()
+
+        # Keep five helpers live without timing sleeps in the test. The next
+        # request must not discard a running job to make room.
+        release = sb.root / "release-jobs"
+        write_exec(sb.bin / "magmucot-sync", f"""#!/bin/sh
+[ ! -e /proc/$$/fd/8 ] && [ ! -e /proc/$$/fd/9 ] || exit 2
+i=0
+while [ ! -e {str(release)!r} ]; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || exit 3
+    sleep 0.05
+done
+awk 'BEGIN {{for (i=1; i<=220; i++) print "row-" i}}'
+""")
+        active = []
+        try:
+            for i in range(5):
+                reply = parse_json(assert_ok(sb.svc("async", "rclone-run", f"job{i}", timeout=3)))
+                active.append(reply["job_id"])
+            assert_fail(sb.svc("async", "rclone-run", "overflow", timeout=3), "busy")
+            for jid in active:
+                assert parse_json(assert_ok(sb.svc("job-status", jid, timeout=3)))["state"] == "running"
+        finally:
+            release.touch()
+        for jid in active:
+            job = wait_job(sb, jid)
+            assert job["state"] == "ok" and job["log"].splitlines()[-1] == "row-220"
+            saved = (sb.run / "jobs" / f"{jid}.log").read_text().splitlines()
+            assert len(saved) == 200 and saved[0] == "row-21"
+
+
+def test_24_lifecycle_lock_timeout() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        sb = Sandbox(Path(td))
+        install_mock_builtins(sb)
+        with (sb.run / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            denied = sb.svc("boot", timeout=7)
+            assert_fail(denied, "package lock timeout", "boot with busy package lock")
+            assert "package lock timeout" in (sb.run / "svc.log").read_text()
+        assert_ok(sb.svc("boot", timeout=7), "boot after package lock release")
+
+
+def test_25_secondary_transfer_unmount() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        sb = Sandbox(Path(td))
+        install_mock_builtins(sb)
+        # Drive svc -> sync unmount, not just the sync command in isolation.
+        # Only a child sleeper owned by this test can appear in the PID fixture.
+        root = sb.root / "mnt"
+        volume = root / "SECOND"
+        src = volume / "photos"
+        src.mkdir(parents=True)
+        other = root / "OTHER"
+        other.mkdir()
+        sb.mounts.write_text(f"/dev/sdb1 {volume} ext4 rw 0 0\n")
+        sb.svc_script.write_text(sb.svc_script.read_text().replace("/tmp/mnt", str(root)))
+        sync = sb.install_patched_script("magmucot-sync", [
+            ("/proc/mounts", str(sb.mounts)),
+            ("/tmp/mnt", str(root)),
+            (r"\/tmp\/mnt", str(root).replace("/", r"\/")),
+        ])
+        shutil.copy2(sync, sb.bin / "magmucot-sync")
+        transfer = sb.root / "rclone-sleeper"
+        transfer.symlink_to(shutil.which("sleep"))
+        pid_marker = sb.run / "rclone-active.pid"
+        src_marker = sb.run / "rclone-active.src"
+        child = subprocess.Popen([str(transfer), "30"], env=sb.env())
+        try:
+            src_marker.write_text(f"{src}\n")
+            pid_marker.write_text(f"{child.pid}\n")
+            assert_ok(sb.svc("unmount", str(other)), "other secondary volume")
+            assert child.poll() is None and src_marker.exists()
+            assert_ok(sb.svc("unmount", str(volume)), "unmount secondary transfer volume")
+            assert child.wait(timeout=3) == -signal.SIGTERM
+            assert not pid_marker.exists() and not src_marker.exists()
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=3)
+
+        # Missing PID, then no markers: both shutdown paths should be harmless.
+        src_marker.write_text(f"{src}\n")
+        assert_ok(sb.svc("shutdown"), "stale transfer source")
+        src_marker.unlink(missing_ok=True)
+        assert_ok(sb.svc("shutdown"), "no transfer")
+        assert src.is_dir()
+
+
+def test_26_portable_json() -> None:
+    """Only select the BusyBox awk applet, never bypass PATH mocks via ash."""
+    with tempfile.TemporaryDirectory() as td:
+        sb = Sandbox(Path(td))
+        mount = sb.root / "mnt"
+        volume = mount / 'USB "Music"'
+        share = volume / 'Музыка "2026"'
+        share.mkdir(parents=True)
+        sb.mounts.write_text("/dev/sdb1 " + str(volume).replace(" ", r"\040") + " ext4 rw 0 0\n")
+        (sb.webdav_cfg / "share").write_text(f"{share}\n")
+        (sb.webdav_cfg / "mode").write_text("ro\n")
+        # Only read-only WebDAV verbs. The TLS lifecycle has its own suite.
+        service = WEBDAV_SRC.read_text().replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", 'PATH="$PATH"')
+        for path, replacement in (("/tmp/mnt", mount), ("/proc/mounts", sb.mounts),
+                                  ("/jffs/configs/usb-webdav", sb.webdav_cfg),
+                                  ("/var/run/usb-webdav", sb.webdav_run),
+                                  ("/usr/sbin/dufs", sb.root / "no-server")):
+            assert path in service
+            service = service.replace(path, str(replacement))
+        webdav = write_exec(sb.scripts / "usb-webdav", service)
+        busybox = shutil.which("busybox")
+        for implementation in (["host", "busybox"] if busybox else ["host"]):
+            if implementation == "busybox":
+                (sb.mock_bin / "awk").symlink_to(Path(busybox).resolve())
+            for helper in ("svc", "notify", "sync", "stats", "speedtest", "threat", "adguard", "webdav"):
+                script = WEBDAV_SRC if helper == "webdav" else MAGMUCOT_DIR / f"magmucot-{helper}"
+                # Invoke the actual encoder function in isolation, not the CLI
+                # dispatch. A shell argument cannot carry NUL.
+                source = script.read_text()
+                start = source.index("json_esc() {")
+                end = source.index("\n}", start) + 2
+                encoder = source[start:end] + '\njson_esc "$1"\n'
+                label = f"{helper} ({implementation} awk)"
+                for value in ("", 'Отчёт "A" \\ 2026\tdata\r\n', "".join(map(chr, range(1, 32)))):
+                    reply = run_cmd(["/bin/sh", "-c", encoder, helper, value], env=sb.env())
+                    escaped = assert_ok(reply, label)
+                    assert parse_json('"' + escaped + '"', label) == value, label
+
+            volumes = parse_json(assert_ok(run_cmd(["/bin/sh", str(webdav), "list-volumes"], env=sb.env())))
+            assert volumes == [{"volume": str(volume), "name": volume.name, "folders": [str(share)]}]
+            status = parse_json(assert_ok(run_cmd(["/bin/sh", str(webdav), "status-json"], env=sb.env())))
+            assert status["share"] == str(share) and not status["running"]
+            print(f"JSON roundtrips: {implementation} awk, 8 helpers + WebDAV list/status")
 
 
 # ---------------------------------------------------------------------------
@@ -2228,11 +2508,17 @@ TESTS = [
     ("19 AdGuard postconf, low-mem YAML, 3-restart failover", test_19_adguard_postconf_yaml_failover),
     ("20 Threat Guard ipset swap, anti-lockout, .txt.gz, rollback", test_20_threat_guard),
     ("21 speedtest, sync (USB DB + rclone guard), stats", test_21_speedtest_sync_stats),
-    ("22 C harness (magmucot_cgi.c validators + POST gate)", test_22_c_cgi_validators),
+    ("22 C harness (CGI validators, POST gate, helper argv, MIME)", test_22_c_cgi_validators),
+    ("23 async helpers, polling and error propagation", test_23_helper_routing_and_results),
+    ("24 bounded lifecycle lock and recovery", test_24_lifecycle_lock_timeout),
+    ("25 unmount active secondary transfer, stale-marker shutdown", test_25_secondary_transfer_unmount),
+    ("26 JSON label roundtrips (host + optional BusyBox awk)", test_26_portable_json),
 ]
 
 
 def main() -> int:
+    if not __debug__:
+        raise RuntimeError("Run without -O: assertions must be enabled")
     passed = 0
     failed: list[tuple[str, str]] = []
     for name, fn in TESTS:
@@ -2241,6 +2527,7 @@ def main() -> int:
             fn()
         except Exception as exc:
             dt = time.monotonic() - t0
+            traceback.print_exc()
             print(f"FAIL [{dt:.2f}s] {name}: {exc}")
             failed.append((name, str(exc)))
         else:
