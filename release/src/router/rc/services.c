@@ -13208,6 +13208,35 @@ start_aura_rgb_sw(void)
 }
 #endif
 
+#ifdef RTBE58U
+/* A legacy share predates Service Center. An explicit usb-webdav=0 is a
+ * deliberate opt-out; do not treat it like a missing autostart entry. */
+int magmucot_legacy_webdav(void)
+{
+	FILE *fp;
+	char line[128];
+	int fallback = 1;
+
+	if (!f_exists("/jffs/configs/usb-webdav/share"))
+		return 0;
+	if (!f_exists("/usr/sbin/magmucot-svc"))
+		return 1;
+	fp = fopen("/jffs/configs/magmucot/autostart.conf", "r");
+	if (!fp)
+		return errno == ENOENT;
+	while (fgets(line, sizeof(line), fp)) {
+		if (!strncmp(line, "usb-webdav=", sizeof("usb-webdav=") - 1)) {
+			fallback = 0;
+			break;
+		}
+	}
+	if (ferror(fp))
+		fallback = 0;
+	fclose(fp);
+	return fallback;
+}
+#endif
+
 int
 start_services(void)
 {
@@ -13690,7 +13719,7 @@ start_services(void)
 #ifdef RTBE58U
 	if (f_exists("/usr/sbin/magmucot-svc"))
 		eval("/usr/sbin/magmucot-svc", "boot");
-	else if (f_exists("/jffs/configs/usb-webdav/share"))
+	if (magmucot_legacy_webdav())
 		eval("/usr/sbin/usb-webdav", "start");
 #endif
 	run_custom_script("services-start", 0, NULL, NULL);

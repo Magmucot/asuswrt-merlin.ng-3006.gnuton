@@ -849,14 +849,13 @@ void update_wan_state(char *prefix, int state, int reason)
 		run_custom_script("wan-start", 0, tmp, NULL);
 	}
 #ifdef RTBE58U
-	if (f_exists("/usr/sbin/magmucot-notify") && f_exists("/jffs/configs/magmucot/notify.conf")) {
-		if (state == WAN_STATE_CONNECTED) {
-			char *nargv[] = { "/usr/sbin/magmucot-notify", "event", "wan_up", prefix, NULL };
-			_eval(nargv, NULL, 0, NULL);
-		} else if (state == WAN_STATE_DISCONNECTED) {
-			char *nargv[] = { "/usr/sbin/magmucot-notify", "event", "wan_down", prefix, NULL };
-			_eval(nargv, NULL, 0, NULL);
-		}
+	if ((state == WAN_STATE_CONNECTED || state == WAN_STATE_DISCONNECTED) &&
+	    f_exists("/usr/sbin/magmucot-notify") && f_exists("/jffs/configs/magmucot/notify.conf")) {
+		pid_t pid;
+		char *nargv[] = { "/usr/sbin/magmucot-notify", "event",
+			state == WAN_STATE_CONNECTED ? "wan_up" : "wan_down", prefix, NULL };
+		/* Do not block WAN transitions on delivery to remote services. */
+		_eval(nargv, NULL, 0, &pid);
 	}
 #endif
 }

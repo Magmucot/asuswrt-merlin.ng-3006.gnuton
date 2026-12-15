@@ -5,6 +5,9 @@
 */
 
 #include <rc.h>
+#ifdef RTBE58U
+extern int magmucot_legacy_webdav(void);
+#endif
 
 #ifdef RTCONFIG_PERMISSION_MANAGEMENT
 #include <PMS_DBAPIs.h>
@@ -2018,7 +2021,7 @@ _dprintf("%s: stop_cloudsync.\n", __func__);
 #ifdef RTBE58U
 	if (f_exists("/usr/sbin/magmucot-svc"))
 		eval("/usr/sbin/magmucot-svc", "unmount", mnt->mnt_dir);
-	else if (f_exists("/jffs/configs/usb-webdav/share"))
+	if (magmucot_legacy_webdav())
 		eval("/usr/sbin/usb-webdav", "unmount", mnt->mnt_dir);
 #endif
 	run_custom_script("unmount", 120, mnt->mnt_dir, NULL);
@@ -2408,7 +2411,7 @@ _dprintf("usb_path: 4. don't set %s.\n", tmp);
 #ifdef RTBE58U
 		if (f_exists("/usr/sbin/magmucot-svc"))
 			eval("/usr/sbin/magmucot-svc", "mount", mountpoint);
-		else if (f_exists("/jffs/configs/usb-webdav/share"))
+		if (magmucot_legacy_webdav())
 			eval("/usr/sbin/usb-webdav", "mount", mountpoint);
 #endif
 

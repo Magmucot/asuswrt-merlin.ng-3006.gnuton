@@ -255,6 +255,10 @@ static void send_error( int status, char* title, char* extra_header, char* text 
 //#ifdef RTCONFIG_CLOUDSYNC
 void send_page( int status, char* title, char* extra_header, char* text , int fromapp);
 //#endif
+#ifdef RTBE58U
+extern int magmucot_body_limit(void (*input)(char *, FILE *, int, char *));
+extern char *magmucot_api_mime_type(void);
+#endif
 void send_headers( int status, char* title, char* extra_header, char* mime_type, int fromapp);
 void send_token_headers( int status, char* title, char* extra_header, char* mime_type, int fromapp);
 static void handle_request(void);
@@ -739,7 +743,11 @@ send_headers( int status, char* title, char* extra_header, char* mime_type, int 
 	}
 
     if ( mime_type != (char*) 0 ){
-		if(fromapp != FROM_BROWSER && fromapp != FROM_WebView)
+		if(fromapp != FROM_BROWSER && fromapp != FROM_WebView
+#ifdef RTBE58U
+		   && strcmp(mime_type, "text/csv")
+#endif
+		  )
 			(void) fprintf( conn_fp, "Content-Type: %s\r\n", "application/json;charset=UTF-8" );
 		else
 			(void) fprintf( conn_fp, "Content-Type: %s\r\n", mime_type );
@@ -1433,6 +1441,10 @@ handle_request(void)
 	int mime_exception, do_referer, login_state = -1;
 	int fromapp=0;
 	int cl = 0, flags;
+#ifdef RTBE58U
+	unsigned long mag_length = 0;
+	int mag_length_seen = 0, mag_bad_length = 0;
+#endif
 	int referer_result = 1, lock_status = 0, add_try = 0;
 #ifdef RTCONFIG_FINDASUS
 	int i, isDeviceDiscovery=0;
@@ -1590,6 +1602,18 @@ handle_request(void)
 		else if (strncasecmp( cur, "Content-Length:", 15 ) == 0) {
 			cp = &cur[15];
 			cp += strspn( cp, " \t" );
+#ifdef RTBE58U
+			{
+				char *end;
+				/* Keep the original width and decimal semantics for bounded
+				 * handlers. Do not change legacy CGI parsing elsewhere. */
+				mag_length = strtoul(cp, &end, 10);
+				end += strspn(end, " \t\r\n");
+				if (mag_length_seen || !isdigit((unsigned char)*cp) || *end)
+					mag_bad_length = 1;
+				mag_length_seen = 1;
+			}
+#endif
 			cl = strtoul( cp, NULL, 0 );
 			if(cl < 0){
 				send_error( 400, "Bad Request", (char*) 0, "Illegal HTTP Format." );
@@ -1814,6 +1838,29 @@ handle_request(void)
 #endif
 		if (match(handler->pattern, url) || customized_match(handler->pattern, url))
 		{
+			char *response_type = handler->mime_type;
+			int drain_post_body = !strcasecmp(method, "post") && handler->input;
+#ifdef RTBE58U
+			int body_limit = magmucot_body_limit(handler->input);
+			if (body_limit) {
+				/* Single-request connection: never drain an oversized or
+				 * unauthorized Service Center request in the main loop. */
+				if (mag_bad_length) {
+					send_error(400, "Bad Request", NULL, "Invalid Content-Length.");
+					return;
+				}
+				if (mag_length > (unsigned long)body_limit) {
+					send_error(413, "Payload Too Large", NULL, "Request too large.");
+					return;
+				}
+				cl = (int)mag_length;
+				if (cl && strcasecmp(method, "post")) {
+					send_error(400, "Bad Request", NULL, "POST required.");
+					return;
+				}
+				drain_post_body = 0;
+			}
+#endif
 			if ( request_content_range!=NULL && strncasecmp( request_content_range, "bytes=", 6 ) == 0) {
 #ifdef RTCONFIG_TC_GAME_ACC
 				//- This is the download request for tencent game file.
@@ -1839,7 +1886,7 @@ handle_request(void)
 			if(login_state==3 && !fromapp) { // few pages can be shown even someone else login
 				 if(handler->auth || (!strncmp(file, "Main_Login.asp", 14) && login_error_status != 9) || mime_exception&MIME_EXCEPTION_NOPASS)
 				{
-					if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
+					if (drain_post_body)
 						while (cl--) (void)fgetc(conn_fp);
 
 					send_login_page(fromapp, NOLOGIN, NULL, NULL, 0, NOLOGINTRY);
@@ -1878,7 +1925,7 @@ handle_request(void)
 					if(do_referer&CHECK_REFERER){
 						referer_result = referer_check(referer, fromapp);
 						if(referer_result != 0){
-							if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
+							if (drain_post_body)
 								while (cl--) (void)fgetc(conn_fp);
 
 							send_login_page(fromapp, referer_result, NULL, NULL, 0, NOLOGINTRY);
@@ -1890,7 +1937,7 @@ handle_request(void)
 					auth_result = auth_check(url, file, cookies, fromapp, &add_try);
 					if (auth_result != 0)
 					{
-						if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
+						if (drain_post_body)
 							while (cl--) (void)fgetc(conn_fp);
 
 						send_login_page(fromapp, auth_result, url, file, auth_check_dt, add_try);
@@ -1919,7 +1966,7 @@ handle_request(void)
 				if(do_referer&CHECK_REFERER){
 					referer_result = check_noauth_referrer(referer, fromapp);
 					if(referer_result != 0){
-						if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
+						if (drain_post_body)
 							while (cl--) (void)fgetc(conn_fp);
 
 						send_login_page(fromapp, referer_result, NULL, NULL, 0, NOLOGINTRY);
@@ -1941,6 +1988,10 @@ handle_request(void)
 // 2007.11 James. for QISxxx.htm pages }
 			if (handler->input) {
 				handler->input(file, conn_fp, cl, boundary);
+#ifdef RTBE58U
+				if (handler->input == do_magmucot_api_post)
+					response_type = magmucot_api_mime_type();
+#endif
 #if defined(linux)
 				if ((flags = fcntl(fileno(conn_fp), F_GETFL)) != -1 &&
 						fcntl(fileno(conn_fp), F_SETFL, flags | O_NONBLOCK) != -1) {
@@ -2038,9 +2089,9 @@ handle_request(void)
 				(strcmp(url, "QIS_default.cgi") == 0 || strcmp(url, "page_default.cgi") == 0 ||
 				!strcmp(websGetVar(file, "x_Setting", ""), "1"))) {
 				if (!fromapp) set_referer_host();
-				send_token_headers(status, title, final_header, handler->mime_type, fromapp);
+				send_token_headers(status, title, final_header, response_type, fromapp);
 			}else if (strncmp(url, "login.cgi", strlen(url)) != 0 && strcmp(file, "login_v2.cgi")) {
-				send_headers(status, title, final_header, handler->mime_type, fromapp);
+				send_headers(status, title, final_header, response_type, fromapp);
 			}
 			if (status != 304 && strcasecmp(method, "head") != 0 && handler->output) {
 				handler->output(file, conn_fp);

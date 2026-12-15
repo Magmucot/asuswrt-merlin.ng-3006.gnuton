@@ -2850,9 +2850,17 @@ int start_cake(void)
 	char nvnat[16];
 	int nat;
 	char wan[IFNAMSIZ];
+	const char *wan_ifname = wan;
+	const char *ul_prio, *dl_prio, *rtt_opt, *ack_opt, *ul_iso, *dl_iso;
+	char ul_opts[128], dl_opts[160];
+	const char *nv;
 
 	strlcpy(wan, get_wan_ifname(wan_primary_ifunit()), sizeof(wan));
 	if (!is_valid_ifname(wan)) return -1;
+
+	/* Stop using the old interface names before replacing the config. */
+	if (f_exists("/var/run/cake-qos.status") && f_exists(qosfn))
+		eval((char *)qosfn, "stop");
 
 	if((f = fopen("/etc/cake-qos.conf", "w")) == NULL) return -2;
 
@@ -2884,11 +2892,6 @@ int start_cake(void)
 		snprintf(obwstr, sizeof(obwstr), "bandwidth %dkbit", obw);
 
 	snprintf(overheadstr, sizeof(overheadstr), "overhead %d mpu %d", nvram_get_int("qos_overhead"), nvram_get_int("qos_mpu"));
-
-	const char *wan_ifname = wan;
-	const char *ul_prio, *dl_prio, *rtt_opt, *ack_opt, *ul_iso, *dl_iso;
-	char ul_opts[128], dl_opts[160];
-	const char *nv;
 
 	snprintf(nvnat, sizeof (nvnat), "wan%d_nat_x", wan_primary_ifunit());
 	nat = nvram_get_int(nvnat);
@@ -2968,6 +2971,7 @@ int start_cake(void)
 
 		"case \"$1\" in\n"
 		"start)\n"
+		"[ ! -f \"$STATUS\" ] || \"$0\" stop\n"
 		"ERR=0\n"
 		"# Upload\n"
 		"\tOUT=$(tc qdisc add dev $ULIF root cake $ULPRIOQUEUE $ULBW $OVERHEAD $FRAMING $ULOPTIONS 2>&1) || { ERR=1; logger -t cake-qos \"egress failed: $OUT\"; }\n\n"

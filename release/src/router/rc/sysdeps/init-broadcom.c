@@ -19325,7 +19325,10 @@ void hnd_nat_ac_init(int bootup)
 #endif
 
 	if (nvram_match("fc_disable", "1")) {
+#if defined(RTCONFIG_HND_ROUTER_AX_675X) || defined(BCM6765) || defined(BCM6764) || defined(BCM6766)
+		/* Archer uses the FC hardware path; Runner has an independent switch. */
 		nvram_set_int("runner_disable", 1);
+#endif
 		fc_fini();
 	}
 	else if (!bootup)

@@ -8352,6 +8352,91 @@ write_porttrigger(FILE *fp, char *wan_if, int is_nat)
 	free(nv);
 }
 
+#ifdef RTCONFIG_DNSQUERY_INTERCEPT
+static void mangle_dns_queue(char *table, char *add)
+{
+	char *argv[] = {
+		table, "-t", "mangle", "-C", "POSTROUTING",
+#ifdef RTCONFIG_HNS
+		"-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357",
+#else
+		"!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0",
+#endif
+		"--queue-bypass", NULL
+	};
+	int enabled = nvram_get_int("nfcm_enable") == 1;
+	int present;
+
+#ifdef RTCONFIG_AMAS
+	if (aimesh_re_node())
+		enabled = 0;
+#endif
+	present = _eval(argv, NULL, 0, NULL);
+	if ((enabled && present == 1) || (!enabled && present == 0)) {
+		argv[3] = enabled ? add : "-D";
+		_eval(argv, NULL, 0, NULL);
+	}
+}
+#endif
+
+#if defined(RTCONFIG_DNSFILTER) && defined(RTCONFIG_IPV6) && !defined(BCM4912)
+/* The QoS paths may retain mangle. Replace just our chains and the four
+ * hooks emitted by dnsfilter6_settings_mangle(), in the SAME transaction.
+ * Never flush INPUT/FORWARD, or remove a live hook before a restore succeeds. */
+static void mangle_dnsfilter6(void)
+{
+	static char path[] = "/tmp/mangle_rules_ipv6.dnsfilter";
+	static char *base[] = { "INPUT", "FORWARD" };
+	static char *target[] = { "DNSFILTERI", "DNSFILTERF" };
+	static char *proto[] = { "udp", "tcp" };
+	int i, j, rc, active, found = 0, hook[2][2];
+	FILE *fp;
+
+	if (!ipv6_enabled())
+		return;
+	active = nvram_get_int("dnsfilter_enable_x");
+	for (i = 0; i < 2; i++) {
+		for (j = 0; j < 2; j++) {
+			rc = eval("ip6tables", "-t", "mangle", "-C", base[i], "-i", "br+",
+				  "-p", proto[j], "-m", proto[j], "--dport", "53", "-j", target[i]);
+			/* Some xtables versions reject -C with an unknown jump
+			 * on first boot. Only treat this as absence if the target
+			 * chain really does not exist. */
+			if (rc == 2 && eval("ip6tables", "-t", "mangle", "-S", target[i]) == 1)
+				rc = 1;
+			if (rc != 0 && rc != 1)
+				return;
+			hook[i][j] = (rc == 0);
+			found |= hook[i][j];
+		}
+	}
+	if (!active && !found)
+		return;
+
+	fp = fopen(path, "w");
+	if (!fp)
+		return;
+	fprintf(fp, "*mangle\n"
+		    ":DNSFILTERI - [0:0]\n"
+		    ":DNSFILTERF - [0:0]\n"
+		    ":DNSFILTER_DOT - [0:0]\n"
+		    "-F DNSFILTERI\n-F DNSFILTERF\n-F DNSFILTER_DOT\n");
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < 2; j++)
+			if (hook[i][j])
+				fprintf(fp, "-D %s -i br+ -p %s -m %s --dport 53 -j %s\n",
+					base[i], proto[j], proto[j], target[i]);
+	if (active)
+		dnsfilter6_settings_mangle(fp);
+	fprintf(fp, "COMMIT\n");
+	rc = ferror(fp);
+	if (fclose(fp) || rc)
+		return;
+	rc = eval("ip6tables-restore", "--noflush", path);
+	rule_apply_checking("firewall", __LINE__, path, rc);
+}
+#endif
+
 void
 mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 {
@@ -8379,17 +8464,7 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 #endif
 	}
 #ifdef RTCONFIG_DNSQUERY_INTERCEPT
-        if(nvram_get_int("nfcm_enable") == 1)
-        {
-#ifdef RTCONFIG_AMAS
-            if(aimesh_re_node() == 0)
-#endif
-#ifdef RTCONFIG_HNS
-		eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass");
-#else
-		eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
-#endif
-        }
+	mangle_dns_queue("iptables", "-A");
 #endif
 
 #ifdef RTCONFIG_IPV6
@@ -8402,18 +8477,8 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 	}
 
 #ifdef RTCONFIG_DNSQUERY_INTERCEPT
-	if(nvram_get_int("nfcm_enable") == 1)
-	{
-#ifdef RTCONFIG_AMAS
-	if(aimesh_re_node() == 0)
+	mangle_dns_queue("ip6tables", "-A");
 #endif
-#ifdef RTCONFIG_HNS
-                eval("ip6tables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass");
-#else
-                eval("ip6tables", "-t", "mangle", "-A", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
-#endif
-	}
-#endif //RTCONFIG_DNSQUERY_INTERCEPT
 #endif //RTCONFIG_IPV6
 
 /* Workaround for neighbour solicitation flood from Comcast */
@@ -8461,30 +8526,9 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 #endif /* RTCONFIG_IPV6 */
 #endif /* RTCONFIG_YANDEXDNS */
 
-#ifdef RTCONFIG_DNSFILTER
-#ifdef RTCONFIG_IPV6
-#ifndef BCM4912 /* 5.04 has full dnat support */
-	if (nvram_get_int("dnsfilter_enable_x") && ipv6_enabled()) {
-		FILE *fp;
-
-		fp = fopen("/tmp/mangle_rules_ipv6.dnsfilter", "w");
-		if (fp != NULL) {
-			fprintf(fp, "*mangle\n"
-			    ":DNSFILTERI - [0:0]\n"
-			    ":DNSFILTERF - [0:0]\n"
-			    ":DNSFILTER_DOT - [0:0]\n");
-
-			dnsfilter6_settings_mangle(fp);
-
-			fprintf(fp, "COMMIT\n");
-			fclose(fp);
-
-			eval("ip6tables-restore", "--noflush", "/tmp/mangle_rules_ipv6.dnsfilter");
-		}
-	}
-#endif /* BCM4912 */
-#endif /* RTCONFIG_IPV6 */
-#endif /* RTCONFIG_DNSFILTER */
+#if defined(RTCONFIG_DNSFILTER) && defined(RTCONFIG_IPV6) && !defined(BCM4912)
+	mangle_dnsfilter6();
+#endif
 
 	/* In Bangladesh, ISPs force the packet TTL as 1 at modem side to block ip sharing.
 	 * Increase the TTL once the packet come at WAN with TTL=1 */
@@ -8724,43 +8768,12 @@ mangle_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 	}
 
 #ifdef RTCONFIG_DNSQUERY_INTERCEPT
-        if(nvram_get_int("nfcm_enable") == 1)
-        {
-#ifdef RTCONFIG_AMAS
-            if(aimesh_re_node() == 0)
-#endif
-#ifdef RTCONFIG_HNS
-                eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass");
-#else
-                eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
-#endif
-        }
+	mangle_dns_queue("iptables", "-A");
 #endif
 
-#ifdef RTCONFIG_DNSFILTER
-#ifdef RTCONFIG_IPV6
-#ifndef BCM4912 /* 5.04 has full dnat support */
-	if (nvram_get_int("dnsfilter_enable_x") && ipv6_enabled()) {
-		FILE *fp;
-
-		fp = fopen("/tmp/mangle_rules_ipv6.dnsfilter", "w");
-		if (fp != NULL) {
-			fprintf(fp, "*mangle\n"
-				":DNSFILTERI - [0:0]\n"
-				":DNSFILTERF - [0:0]\n"
-				":DNSFILTER_DOT - [0:0]\n");
-
-			dnsfilter6_settings_mangle(fp);
-
-			fprintf(fp, "COMMIT\n");
-			fclose(fp);
-
-			eval("ip6tables-restore", "--noflush", "/tmp/mangle_rules_ipv6.dnsfilter");
-		}
-	}
-#endif /* BCM4912 */
-#endif /* RTCONFIG_IPV6 */
-#endif /* RTCONFIG_DNSFILTER */
+#if defined(RTCONFIG_DNSFILTER) && defined(RTCONFIG_IPV6) && !defined(BCM4912)
+	mangle_dnsfilter6();
+#endif
 
 /* Workaround for neighbour solicitation flood from Comcast */
 #ifdef RTCONFIG_IPV6
@@ -8781,18 +8794,8 @@ mangle_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 		}
 	}
 #ifdef RTCONFIG_DNSQUERY_INTERCEPT
-        if(nvram_get_int("nfcm_enable") == 1)
-        {
-#ifdef RTCONFIG_AMAS
-            if(aimesh_re_node() == 0)
+	mangle_dns_queue("ip6tables", "-I");
 #endif
-#ifdef RTCONFIG_HNS
-                eval("ip6tables", "-t", "mangle", "-I", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass"); /*first rule*/
-#else
-                eval("ip6tables", "-t", "mangle", "-I", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass"); /*first rule*/
-#endif
-	}
-#endif //RTCONFIG_DNSQUERY_INTERCEPT
 #endif //RTCONFIG_IPV6
 
 #ifdef RTCONFIG_FBWIFI
