@@ -1755,13 +1755,17 @@ function show_menu(){
 		}
 	}
 
+	// Do not render a pre-upgrade menu without the RT-BE58U service tabs.
+	var menuCacheTag = based_modelid == "RT-BE58U" ? ".rt-be58u-services-v1" : "";
+	var menuListKey = "menuList." + ui_lang + menuCacheTag;
+	var menuExcludeKey = "menuExclude" + menuCacheTag;
 	try{
-		showMenuTree(Session.get("menuList." + ui_lang), Session.get("menuExclude"));
+		showMenuTree(Session.get(menuListKey), Session.get(menuExcludeKey));
 
 		setTimeout(function(){
 			require(['/require/modules/menuTree.js'], function(menuTree){
-				Session.set("menuList." + ui_lang, menuTree.list);
-				Session.set("menuExclude", {
+				Session.set(menuListKey, menuTree.list);
+				Session.set(menuExcludeKey, {
 					menus: menuTree.exclude.menus(),
 					tabs: menuTree.exclude.tabs()
 				});
@@ -1777,8 +1781,8 @@ function show_menu(){
 				tabs: menuTree.exclude.tabs()
 			};
 
-			Session.set("menuList." + ui_lang, menuList);
-			Session.set("menuExclude", menuExclude);
+			Session.set(menuListKey, menuList);
+			Session.set(menuExcludeKey, menuExclude);
 			showMenuTree(menuList, menuExclude);
 			if(parent.webWrapper) setTimeout(parent.setupBusinessUI, 100)
 		});

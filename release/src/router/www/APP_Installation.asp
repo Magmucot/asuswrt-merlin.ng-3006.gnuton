@@ -571,6 +571,17 @@ function show_apps(){
 		htmlcode += '<div style="margin-top:10px;"></div><br/><br/></td></tr>\n';
 	}
 
+	// Dufs is part of the RT-BE58U firmware, not a Download Master package.
+	if (based_modelid == "RT-BE58U" && usb_support && re_mode != "1") {
+		var dufsUrl = "Tools_USBWebDAV.asp";
+		var dufsDescription = ('<% nvram_get("preferred_lang"); %>' == "RU")
+			? "Настройка доступа к папке на USB-накопителе по HTTPS, Syncthing и rclone."
+			: "Configure HTTPS access to a USB folder, Syncthing and rclone.";
+		htmlcode += '<tr><td align="center" class="app_table_radius_left" style="width:85px">' +
+			'<a data-app="dufs" class="app_list" style="display:inline-block;" aria-hidden="true" tabindex="-1" href="' + dufsUrl + '"></a></td>' +
+			'<td class="app_table_radius_right" style="width:350px;"><div class="app_name"><a style="text-decoration: underline;" href="' + dufsUrl + '">Dufs (WebDAV)</a></div>' +
+			'<div class="app_desc">' + dufsDescription + '</div><div style="margin-top:10px;"></div><br/><br/></td></tr>';
+	}
 	// show all apps
 	for(var i = 0; i < apps_array.length; i++){
 		if(apps_array[i][0] == "DM2_Utility")

@@ -1,5 +1,11 @@
 ﻿/* menuTree.js */
 define(function(){
+	var magmucotTools = based_modelid == "RT-BE58U";
+	// Without vendor DPI, the legacy monitor is also in the earlier QoS menu.
+	var magmucotTrafficFirst = magmucotTools && !isSupport("traffic_analyzer") &&
+		!isSupport("dns_dpi") && !isSupport("ark_qoe");
+	var legacyTrafficTab = {url: "Main_TrafficMonitor_realtime.asp", tabName: "<#traffic_monitor#>"};
+	var magmucotTrafficTab = {url: "Tools_TrafficStats.asp", tabName: "<#Magmucot_Traffic#>"};
 	var menuTree = {
 		list: [
 			/*
@@ -101,7 +107,8 @@ define(function(){
 				tab: [
 					{url: "AdaptiveQoS_Bandwidth_Monitor.asp", tabName: "<#Bandwidth_monitor#>"},
 					{url: "QoS_EZQoS.asp", tabName: "<#Adaptive_QoS#>"},
-					{url: "QoS_Stats.asp", tabName: "Classification"},
+					{url: "QoS_Stats.asp", tabName: magmucotTools ?
+						('<% nvram_get("preferred_lang"); %>' == "RU" ? "Статистика QoS" : "QoS Statistics") : "Classification"},
 					{url: "AdaptiveQoS_WebHistory.asp", tabName: "<#Adaptive_History#>"},
 					{url: "AdaptiveQoS_ROG.asp", tabName: "<table style='margin-top:-7px;'><tr><td><img src='/images/ROG_Logo.png' style='border:0px;width:32px;'></td><td>ROG First</td></tr></table>"}, 
 					{url: "Main_Spectrum_Content.asp", tabName: "<#Spectrum_title#>"},
@@ -123,14 +130,14 @@ define(function(){
 				menuName: "<#Traffic_Analyzer#>",
 				index: "menu_TrafficAnalyzer", 
 				tab: [
-					{url: "Main_TrafficMonitor_realtime.asp", tabName: "<#traffic_monitor#>"},
+					magmucotTrafficFirst ? magmucotTrafficTab : legacyTrafficTab,
 					{url: "Main_TrafficMonitor_last24.asp", tabName: "__INHERIT__"},
 					{url: "Main_TrafficMonitor_daily.asp", tabName: "__INHERIT__"},
 					{url: "Main_TrafficMonitor_monthly.asp", tabName: "__INHERIT__"},
 					{url: "Main_TrafficMonitor_settings.asp", tabName: "__INHERIT__"},
 					{url: "TrafficAnalyzer_Statistic.asp", tabName: "<#Statistic#>"},
 					{url: "AdaptiveQoS_TrafficLimiter.asp", tabName: "Traffic Limiter"},
-					{url: "Tools_TrafficStats.asp", tabName: "<#Magmucot_Traffic#>"},
+					magmucotTrafficFirst ? legacyTrafficTab : magmucotTrafficTab,
 					{url: "Tools_Speedtest.asp", tabName: "<#Magmucot_Speedtest#>"},
                                         {url: "NULL", tabName: "__INHERIT__"}
 				] 
@@ -172,7 +179,7 @@ define(function(){
 					{url: "PrinterServer.asp", tabName: "__INHERIT__"},
 					{url: "Advanced_Modem_Content.asp", tabName: "__INHERIT__"},
 					{url: "Advanced_TimeMachine.asp", tabName: "__INHERIT__"},
-					{url: "Tools_USBWebDAV.asp", tabName: "<#Magmucot_WebDAV#>"},
+					{url: "Tools_USBWebDAV.asp", tabName: magmucotTools ? "Dufs (WebDAV)" : "<#Magmucot_WebDAV#>"},
 					{url: "Advanced_TencentDownloadAcceleration.asp", tabName: "__INHERIT__"},
 					{url: "fileflex.asp", tabName: "__INHERIT__"},
 					{url: "NULL", tabName: "__INHERIT__"}
@@ -332,6 +339,7 @@ define(function(){
 					{url: "Advanced_MultiFuncBtn.asp", tabName: "Multi-Function Button"},
 					{url: "Tools_OtherSettings.asp", tabName: "Tweaks"},
 					{url: "Tools_ServiceCenter.asp", tabName: "<#Magmucot_SvcCenter#>"},
+					{url: "Tools_AdGuardHome.asp", tabName: "AdGuard Home"},
 					{url: "Tools_Notifications.asp", tabName: "<#Magmucot_Notify#>"},
 					{url: "NULL", tabName: "__INHERIT__"}
 				]
@@ -385,7 +393,7 @@ define(function(){
 					retArray.push("menu_AiProtection");
 				}
 				
-				if(!isSupport("traffic_analyzer") && !isSupport("dns_dpi")){
+				if(!magmucotTools && !isSupport("traffic_analyzer") && !isSupport("dns_dpi")){
 					retArray.push("menu_TrafficAnalyzer");
 				}
 
@@ -546,8 +554,9 @@ define(function(){
 					retArray.push("DNSDirector.asp");
 				}
 
-				if(based_modelid != "RT-BE58U"){
+				if(!magmucotTools){
 					retArray.push("Tools_ServiceCenter.asp");
+					retArray.push("Tools_AdGuardHome.asp");
 					retArray.push("Tools_Notifications.asp");
 					retArray.push("Tools_TrafficStats.asp");
 					retArray.push("Tools_Speedtest.asp");
@@ -883,7 +892,8 @@ define(function(){
 				if(isSupport("wifi7")){
 					retArray.push("cloud_sync.asp");
 					retArray.push("cloud_router_sync.asp");
-					retArray.push("QoS_Stats.asp");
+					if(!magmucotTools)
+						retArray.push("QoS_Stats.asp");
 				}
 
 				/* Operation Mode */
