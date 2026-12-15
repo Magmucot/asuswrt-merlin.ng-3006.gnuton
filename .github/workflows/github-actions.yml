@@ -180,6 +180,22 @@ jobs:
                 exit 1
             fi
 
+            # Pin branch builds to the event commit, not a later ref tip.
+            source_sha=$(git -C "${PROJECT_DIR}" rev-parse --verify HEAD)
+            if [[ "${GITHUB_REF_TYPE}" == "branch" &&
+                  ( "${GITHUB_EVENT_NAME}" == "push" || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ) &&
+                  "${source_sha}" != "${GITHUB_SHA}" ]]; then
+                echo "Branch tip differs from event SHA; fetching ${GITHUB_SHA}."
+                git -C "${PROJECT_DIR}" fetch --no-tags --depth 1 origin "${GITHUB_SHA}"
+                git -C "${PROJECT_DIR}" checkout --detach "${GITHUB_SHA}"
+                source_sha=$(git -C "${PROJECT_DIR}" rev-parse --verify HEAD)
+                if [[ "${source_sha}" != "${GITHUB_SHA}" ]]; then
+                    echo "::error::Expected event SHA ${GITHUB_SHA}, got ${source_sha}."
+                    exit 1
+                fi
+            fi
+            echo "Build source SHA: ${source_sha}"
+
             ls /home/docker
         - name: "Set version"
           if: matrix.cfg.skip == false
