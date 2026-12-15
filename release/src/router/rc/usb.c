@@ -2015,6 +2015,10 @@ _dprintf("%s: stop_cloudsync.\n", __func__);
 		stop_usb_swap(mnt->mnt_dir);
 #endif	
 
+#ifdef RTBE58U
+	if (f_exists("/jffs/configs/usb-webdav/share"))
+		eval("/usr/sbin/usb-webdav", "unmount", mnt->mnt_dir);
+#endif
 	run_custom_script("unmount", 120, mnt->mnt_dir, NULL);
 
 	sync();
@@ -2399,6 +2403,10 @@ _dprintf("usb_path: 4. don't set %s.\n", tmp);
 			// run_nvscript("script_usbmount", mountpoint, 3);
 
 		run_custom_script("post-mount", 120, mountpoint, NULL);
+#ifdef RTBE58U
+		if (f_exists("/jffs/configs/usb-webdav/share"))
+			eval("/usr/sbin/usb-webdav", "mount", mountpoint);
+#endif
 
 #if defined(RTCONFIG_CLOUDSYNC)
 		char word[PATH_MAX], *next_word;

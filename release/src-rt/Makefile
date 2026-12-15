@@ -5192,6 +5192,10 @@ define RouterOptions
 endef
 
 define BusyboxOptions
+	if [ "$(BUILD_NAME)" = "RT-BE58U" ]; then \
+		sed -i "/CONFIG_SETUIDGID/d" $(1); \
+		echo "CONFIG_SETUIDGID=y" >>$(1); \
+	fi;
 	if [ "$(CONFIG_LINUX26)" = "y" ]; then \
 		sed -i "/CONFIG_FEATURE_2_4_MODULES/d" $(1); \
 		echo "# CONFIG_FEATURE_2_4_MODULES is not set" >>$(1); \

@@ -13687,6 +13687,10 @@ start_services(void)
 	exe_ark_migrate_run();
 #endif
 
+#ifdef RTBE58U
+	if (f_exists("/jffs/configs/usb-webdav/share"))
+		eval("/usr/sbin/usb-webdav", "start");
+#endif
 	run_custom_script("services-start", 0, NULL, NULL);
 
 	return 0;
@@ -13696,6 +13700,10 @@ void
 stop_services(void)
 {
 	run_custom_script("services-stop", 0, NULL, NULL);
+#ifdef RTBE58U
+	if (f_exists("/jffs/configs/usb-webdav/share"))
+		eval("/usr/sbin/usb-webdav", "stop");
+#endif
 #ifdef RTCONFIG_GTBOOSTER
 	stop_ark_engine(1);
 #endif

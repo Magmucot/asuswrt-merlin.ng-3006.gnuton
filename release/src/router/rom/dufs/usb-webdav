@@ -1,0 +1,150 @@
+#!/bin/sh
+# One explicitly selected USB directory, independent of ASUS AiCloud.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+cfg=/jffs/configs/usb-webdav
+run=/var/run/usb-webdav
+server=/usr/sbin/dufs
+identity=65532:65532
+port=9443
+
+fail() {
+	echo "usb-webdav: $*" >&2
+	exit 1
+}
+
+running() {
+	[ -s "$run/pid" ] || return 1
+	read -r pid < "$run/pid" || return 1
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$(readlink "/proc/$pid/exe")" = "$server" ]
+}
+
+stop_server() {
+	if running; then
+		kill -TERM "$pid"
+		for n in 1 2 3 4 5; do
+			running || break
+			sleep 1
+		done
+		if running; then fail "still running"; fi
+	fi
+	: > "$run/pid"
+}
+
+check_share() {
+	# Accept exactly one directory below a mounted volume. Never serve
+	# /tmp/mnt, the volume root, a symlink, or a stale mount directory.
+	volume=${share%/*}
+	[ "${volume%/*}" = /tmp/mnt ] || fail "expected /tmp/mnt/VOLUME/FOLDER"
+	[ -n "${share##*/}" ] || fail "missing folder"
+	[ "$(readlink -f "$volume")" = "$volume" ] || fail "invalid volume"
+	awk -v dir="$volume" '{ gsub(/\\040/, " ", $2); if ($2 == dir) found=1 }
+		END { exit !found }' /proc/mounts || fail "USB volume is not mounted"
+	[ "$(readlink -f "$share")" = "$share" ] && [ ! -L "$share" ] ||
+		fail "invalid folder"
+}
+
+lan_address() {
+	ip=$(nvram get lan_ipaddr)
+	printf '%s\n' "$ip" | awk -F. '
+		NF != 4 || NR != 1 || $1 == 0 || $1 >= 224 {exit 1}
+		{for (i=1; i<=4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1}' ||
+		fail "LAN address unavailable"
+}
+
+start_server() {
+	[ -s "$cfg/share" ] || return 0
+	running && return 0
+	read -r share < "$cfg/share"
+	check_share
+	[ -d "$share" ] || fail "share missing"
+	lan_address
+	read -r mode < "$cfg/mode"
+	case "$mode" in
+		ro) set -- ;;
+		rw) set -- --allow-upload --allow-delete ;;
+		*) fail "invalid access mode" ;;
+	esac
+	read -r hash < "$cfg/password"
+	case "$hash" in '$6$'*) ;; *) fail "invalid password hash" ;; esac
+
+	# Keep JFFS private. Only the dedicated service group can read these copies.
+	cp "$cfg/cert.pem" "$run/cert.pem"
+	cp "$cfg/key.pem" "$run/key.pem"
+	printf 'auth:\n  - "dav:%s@/:%s"\n' "$hash" "$mode" > "$run/auth.yaml"
+	chown 0:65532 "$run" "$run/key.pem" "$run/cert.pem" "$run/auth.yaml"
+	chmod 0710 "$run"
+	chmod 0640 "$run/key.pem" "$run/cert.pem" "$run/auth.yaml"
+	env -i PATH="$PATH" /bin/busybox setuidgid "$identity" "$server" \
+		--config "$run/auth.yaml" --bind "$ip" --port "$port" \
+		--tls-cert "$run/cert.pem" --tls-key "$run/key.pem" \
+		--log-format '' "$@" "$share" 9>&- </dev/null >"$run/log" 2>&1 &
+	echo "$!" > "$run/pid"
+	sleep 1
+	running || fail "start failed, check $run/log"
+	printf 'https://%s:%s/ (%s)\n' "$ip" "$port" "$mode"
+}
+
+mkdir -p "$run"
+exec 9>"$run/lock"
+flock -x 9
+case "${1:-}" in
+	enable)
+		[ -n "${2:-}" ] || fail "specify /tmp/mnt/VOLUME/FOLDER"
+		share=$2
+		case "$share" in *[[:cntrl:]]*|*\\*) fail "unsupported folder name" ;; esac
+		mode=${3:-ro}
+		case "$mode" in ro|rw) ;; *) fail "expected ro or rw" ;; esac
+		check_share
+		lan_address
+		mkdir -p "$cfg"
+		if [ ! -d "$share" ]; then
+			mkdir "$share"
+			chown -h "$identity" "$share"
+		fi
+		for perm in -r -x; do
+			/bin/busybox setuidgid "$identity" /bin/busybox test "$perm" "$share" ||
+				fail "UID 65532 needs read and directory access"
+		done
+		if [ "$mode" = rw ]; then
+			/bin/busybox setuidgid "$identity" /bin/busybox test -w "$share" ||
+				fail "UID 65532 needs write access"
+		fi
+		# BusyBox may use an external printf. Keep the password out of argv.
+		trap ': > "$run/secret"' EXIT
+		openssl rand -hex 16 > "$run/secret"
+		openssl passwd -6 -stdin < "$run/secret" > "$cfg/password.new"
+		openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+			-nodes -days 365 -config /dev/null -subj "/CN=$ip" \
+			-addext "subjectAltName=IP:$ip" -keyout "$cfg/key.new" -out "$cfg/cert.new"
+		stop_server
+		mv "$cfg/password.new" "$cfg/password"
+		mv "$cfg/key.new" "$cfg/key.pem"
+		mv "$cfg/cert.new" "$cfg/cert.pem"
+		printf '%s\n' "$mode" > "$cfg/mode"
+		printf '%s\n' "$share" > "$cfg/share"
+		start_server
+		printf 'User: dav\nPassword: '
+		cat "$run/secret"
+		openssl x509 -in "$cfg/cert.pem" -noout -fingerprint -sha256
+		;;
+	mount|unmount)
+		[ -s "$cfg/share" ] || exit 0
+		read -r share < "$cfg/share"
+		[ "${share%/*}" = "$(readlink -f "$2")" ] || exit 0
+		if [ "$1" = mount ]; then start_server; else stop_server; fi
+		;;
+	start) start_server ;;
+	stop) stop_server ;;
+	disable)
+		if [ -f "$cfg/share" ]; then : > "$cfg/share"; fi
+		stop_server
+		;;
+	status)
+		if running; then echo "running ($pid)"; else echo stopped; fi
+		if [ -s "$cfg/share" ]; then cat "$cfg/share" "$cfg/mode"; else echo disabled; fi
+		;;
+	*) fail "enable /tmp/mnt/VOLUME/FOLDER [ro|rw] | status | start | stop | disable" ;;
+esac

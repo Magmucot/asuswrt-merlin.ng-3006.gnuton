@@ -141,6 +141,9 @@ endif
 endif
 
 	mkdir -p $(INSTALLDIR)/usr/sbin
+ifeq ($(BUILD_NAME),RT-BE58U)
+	sh dufs/install.sh "$(INSTALLDIR)"
+endif
 ifeq ($(RTCONFIG_RALINK_MT7622),y)
 	install -m 0755 apps_scripts/mtketh_reset.sh $(INSTALLDIR)/usr/sbin
 endif
