@@ -1165,6 +1165,15 @@ ifneq ($(RTCONFIG_DNSQUERY_INTERCEPT),y)
 	rm -rf $(INSTALLDIR)/www/getWanTraffic_Dns.asp
 	rm -rf $(INSTALLDIR)/www/getAppTraffic_Dns.asp
 endif
+ifneq ($(BUILD_NAME),RT-BE58U)
+	rm -rf $(INSTALLDIR)/www/Tools_ServiceCenter.asp
+	rm -rf $(INSTALLDIR)/www/Tools_AdGuardHome.asp
+	rm -rf $(INSTALLDIR)/www/Tools_TrafficStats.asp
+	rm -rf $(INSTALLDIR)/www/Tools_Speedtest.asp
+	rm -rf $(INSTALLDIR)/www/Tools_USBWebDAV.asp
+	rm -rf $(INSTALLDIR)/www/Tools_ThreatGuard.asp
+	rm -rf $(INSTALLDIR)/www/Tools_Notifications.asp
+endif
 	rm -rf $(INSTALLDIR)/www/app_client_stats_page.html
 
 ifeq ($(RTCONFIG_TS_UI),y)

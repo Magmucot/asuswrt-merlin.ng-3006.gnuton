@@ -130,6 +130,8 @@ define(function(){
 					{url: "Main_TrafficMonitor_settings.asp", tabName: "__INHERIT__"},
 					{url: "TrafficAnalyzer_Statistic.asp", tabName: "<#Statistic#>"},
 					{url: "AdaptiveQoS_TrafficLimiter.asp", tabName: "Traffic Limiter"},
+					{url: "Tools_TrafficStats.asp", tabName: "<#Magmucot_Traffic#>"},
+					{url: "Tools_Speedtest.asp", tabName: "<#Magmucot_Speedtest#>"},
                                         {url: "NULL", tabName: "__INHERIT__"}
 				] 
 			},
@@ -170,6 +172,7 @@ define(function(){
 					{url: "PrinterServer.asp", tabName: "__INHERIT__"},
 					{url: "Advanced_Modem_Content.asp", tabName: "__INHERIT__"},
 					{url: "Advanced_TimeMachine.asp", tabName: "__INHERIT__"},
+					{url: "Tools_USBWebDAV.asp", tabName: "<#Magmucot_WebDAV#>"},
 					{url: "Advanced_TencentDownloadAcceleration.asp", tabName: "__INHERIT__"},
 					{url: "fileflex.asp", tabName: "__INHERIT__"},
 					{url: "NULL", tabName: "__INHERIT__"}
@@ -304,7 +307,8 @@ define(function(){
 					{url: "Advanced_BasicFirewall_Content.asp", tabName: "<#menu5_1_1#>"},
 					{url: "Advanced_URLFilter_Content.asp", tabName: "<#menu5_5_2#>"},
 					{url: "Advanced_KeywordFilter_Content.asp", tabName: "<#menu5_5_5#>"},
-					{url: "Advanced_Firewall_Content.asp", tabName: "<#menu5_5_4#>"},		
+					{url: "Advanced_Firewall_Content.asp", tabName: "<#menu5_5_4#>"},
+					{url: "Tools_ThreatGuard.asp", tabName: "<#Magmucot_ThreatGuard#>"},
 					{url: "NULL", tabName: "__INHERIT__"}
 				]
 			},
@@ -327,6 +331,8 @@ define(function(){
 					{url: "Advanced_Privacy.asp", tabName: "<#menu_privacy#>"},
 					{url: "Advanced_MultiFuncBtn.asp", tabName: "Multi-Function Button"},
 					{url: "Tools_OtherSettings.asp", tabName: "Tweaks"},
+					{url: "Tools_ServiceCenter.asp", tabName: "<#Magmucot_SvcCenter#>"},
+					{url: "Tools_Notifications.asp", tabName: "<#Magmucot_Notify#>"},
 					{url: "NULL", tabName: "__INHERIT__"}
 				]
 			},
@@ -538,6 +544,15 @@ define(function(){
 
 				if(!dnsfilter_support){
 					retArray.push("DNSDirector.asp");
+				}
+
+				if(based_modelid != "RT-BE58U"){
+					retArray.push("Tools_ServiceCenter.asp");
+					retArray.push("Tools_Notifications.asp");
+					retArray.push("Tools_TrafficStats.asp");
+					retArray.push("Tools_Speedtest.asp");
+					retArray.push("Tools_USBWebDAV.asp");
+					retArray.push("Tools_ThreatGuard.asp");
 				}
 
 				if(!isSupport("dpi_mals")){

@@ -460,6 +460,20 @@
                 if ((cake_support) && (qos_type == 9)) {
                     document.getElementById('qos_mpu').style.display = "";
                     document.getElementById('qos_mpu_label').style.display = "";
+                    if (document.getElementById('cake_adv_tr'))
+                        document.getElementById('cake_adv_tr').style.display = "";
+                }
+                if (typeof hnd_support !== 'undefined' && hnd_support && document.getElementById('qos_hwaccel_warn_tr') &&
+                    (qos_type == 0 || qos_type == 2 || qos_type == 9)) {
+                    var isRuInit = ('<% nvram_get("preferred_lang"); %>' === 'RU');
+                    document.getElementById('qos_hwaccel_warn_tr').style.display = "";
+                    document.getElementById('qos_hwaccel_warn_txt').innerHTML = isRuInit
+                        ? 'Внимание: выбранный режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner) для точного управления очередями. Проверить или изменить режим можно в <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">Локальная сеть → Управление коммутатором</a>.'
+                        : 'Notice: this QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner) for accurate queue shaping. Check status in <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">LAN → Switch Control</a>.';
+                    if (isRuInit && document.getElementById('cake_adv_summary')) {
+                        document.getElementById('cake_adv_th').textContent = 'Расширенные CAKE / SQM';
+                        document.getElementById('cake_adv_summary').textContent = 'Показать дополнительные параметры очередей';
+                    }
                 }
             } else {	//qos disabled
                 document.getElementById('settingSelection').style.display = "none";
@@ -621,7 +635,11 @@
                     }
                     if(cake_support) {
                         document.getElementById('qos_mpu').style.display = "none";
+                        if (document.getElementById('cake_adv_tr'))
+                            document.getElementById('cake_adv_tr').style.display = "none";
                     }
+                    if (document.getElementById('qos_hwaccel_warn_tr'))
+                        document.getElementById('qos_hwaccel_warn_tr').style.display = "none";
                     if (adaptiveqos_support) {
                         document.getElementById('qos_enable_hint').style.display = "none";
                         show_settings("NonAdaptive");
@@ -1260,6 +1278,8 @@
                     document.getElementById('qos_overhead_tr').style.display = "";
                     document.getElementById('qos_mpu').style.display = "";
                     document.getElementById('qos_mpu_label').style.display = "";
+                    if (document.getElementById('cake_adv_tr'))
+                        document.getElementById('cake_adv_tr').style.display = "";
                 }
                 if(document.form.qos_type_orig.value == 0 && document.form.qos_enable_orig.value != 0){
                     document.form.action_script.value = "restart_qos;restart_firewall";
@@ -1310,6 +1330,22 @@
             }
 
             document.form.qos_type.value = value;
+            if (document.getElementById('cake_adv_tr') && value != 9)
+                document.getElementById('cake_adv_tr').style.display = "none";
+            if (document.getElementById('qos_hwaccel_warn_tr')) {
+                var showWarn = (typeof hnd_support !== 'undefined' && hnd_support && document.form.qos_enable.value == "1" && (value == 0 || value == 2 || value == 9));
+                document.getElementById('qos_hwaccel_warn_tr').style.display = showWarn ? "" : "none";
+                if (showWarn) {
+                    var isRuQos = ('<% nvram_get("preferred_lang"); %>' === 'RU');
+                    document.getElementById('qos_hwaccel_warn_txt').innerHTML = isRuQos
+                        ? 'Внимание: выбранный режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner) для точного управления очередями. Проверить или изменить режим можно в <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">Локальная сеть → Управление коммутатором</a>.'
+                        : 'Notice: this QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner) for accurate queue shaping. Check status in <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">LAN → Switch Control</a>.';
+                    if (isRuQos && document.getElementById('cake_adv_summary')) {
+                        document.getElementById('cake_adv_th').textContent = 'Расширенные CAKE / SQM';
+                        document.getElementById('cake_adv_summary').textContent = 'Показать дополнительные параметры очередей';
+                    }
+                }
+            }
 
             if (value != 2) {
                 var alert_hint = "";
@@ -2289,6 +2325,65 @@
                                                             <option <% nvram_match("qos_atm","1","selected"); %> value="1">ATM</option>
                                                             <option <% nvram_match("qos_atm","2","selected"); %> value="2">PTM</option>
                                                         </select>
+                                                    </td>
+                                                </tr>
+                                                <tr id="qos_hwaccel_warn_tr" style="display:none">
+                                                    <td colspan="3" style="padding:8px 12px; color:var(--wm-warning, #FFCC00); border:1px solid var(--wm-warning, #FFCC00); font-size:12px;">
+                                                        <span id="qos_hwaccel_warn_txt"></span>
+                                                    </td>
+                                                </tr>
+                                                <tr id="cake_adv_tr" style="display:none">
+                                                    <th id="cake_adv_th">CAKE / SQM Advanced</th>
+                                                    <td colspan="2">
+                                                        <details id="cake_adv_details">
+                                                            <summary id="cake_adv_summary" style="cursor:pointer;">Show advanced queue options</summary>
+                                                            <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+                                                                <label>DiffServ:
+                                                                    <select name="qos_cake_prio" class="input_option">
+                                                                        <option value="diffserv3" <% nvram_match("qos_cake_prio","diffserv3","selected"); %>>diffserv3 (default)</option>
+                                                                        <option value="diffserv4" <% nvram_match("qos_cake_prio","diffserv4","selected"); %>>diffserv4</option>
+                                                                        <option value="diffserv8" <% nvram_match("qos_cake_prio","diffserv8","selected"); %>>diffserv8</option>
+                                                                        <option value="besteffort" <% nvram_match("qos_cake_prio","besteffort","selected"); %>>besteffort</option>
+                                                                    </select>
+                                                                </label>
+                                                                <label>Fairness:
+                                                                    <select name="qos_cake_isolate" class="input_option">
+                                                                        <option value="dual" <% nvram_match("qos_cake_isolate","dual","selected"); %>>dual-srchost / dsthost</option>
+                                                                        <option value="triple-isolate" <% nvram_match("qos_cake_isolate","triple-isolate","selected"); %>>triple-isolate</option>
+                                                                        <option value="flows" <% nvram_match("qos_cake_isolate","flows","selected"); %>>flows</option>
+                                                                    </select>
+                                                                </label>
+                                                                <label>RTT:
+                                                                    <select name="qos_cake_rtt" class="input_option">
+                                                                        <option value="lan" <% nvram_match("qos_cake_rtt","lan","selected"); %>>lan (100us)</option>
+                                                                        <option value="metro" <% nvram_match("qos_cake_rtt","metro","selected"); %>>metro (10ms)</option>
+                                                                        <option value="regional" <% nvram_match("qos_cake_rtt","regional","selected"); %>>regional (30ms)</option>
+                                                                        <option value="internet" <% nvram_match("qos_cake_rtt","internet","selected"); %>>internet (100ms)</option>
+                                                                        <option value="oceanic" <% nvram_match("qos_cake_rtt","oceanic","selected"); %>>oceanic (300ms)</option>
+                                                                        <option value="satellite" <% nvram_match("qos_cake_rtt","satellite","selected"); %>>satellite (1000ms)</option>
+                                                                    </select>
+                                                                </label>
+                                                                <label>ACK Filter:
+                                                                    <select name="qos_cake_ack" class="input_option">
+                                                                        <option value="none" <% nvram_match("qos_cake_ack","none","selected"); %>>Off</option>
+                                                                        <option value="ack-filter" <% nvram_match("qos_cake_ack","ack-filter","selected"); %>>ack-filter</option>
+                                                                        <option value="ack-filter-aggressive" <% nvram_match("qos_cake_ack","ack-filter-aggressive","selected"); %>>ack-filter-aggressive</option>
+                                                                    </select>
+                                                                </label>
+                                                                <label>Wash DSCP:
+                                                                    <select name="qos_cake_wash" class="input_option">
+                                                                        <option value="1" <% nvram_match("qos_cake_wash","1","selected"); %>>On</option>
+                                                                        <option value="0" <% nvram_match("qos_cake_wash","0","selected"); %>>Off</option>
+                                                                    </select>
+                                                                </label>
+                                                                <label>Autorate ingress:
+                                                                    <select name="qos_cake_autorate" class="input_option">
+                                                                        <option value="0" <% nvram_match("qos_cake_autorate","0","selected"); %>>Off</option>
+                                                                        <option value="1" <% nvram_match("qos_cake_autorate","1","selected"); %>>On</option>
+                                                                    </select>
+                                                                </label>
+                                                            </div>
+                                                        </details>
                                                     </td>
                                                 </tr>
                                                 <tr id="bandwidth_setting_tr" style="display:none">

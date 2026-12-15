@@ -1049,6 +1049,17 @@ function show_aiboard_info() {
 						<td id="wlc_62_td"></td>
 					</tr>
 				</table>
+				<table id="magmucot_sysinfo_tbl" width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable" style="display:none; margin-top:8px;">
+					<thead>
+						<tr>
+							<td colspan="2" id="mag_si_title">Extended Status (Magmucot)</td>
+						</tr>
+					</thead>
+					<tr><th id="mag_si_usb_th">USB Storage</th><td id="mag_si_usb">-</td></tr>
+					<tr><th id="mag_si_dns_th">DNS Stack</th><td id="mag_si_dns">-</td></tr>
+					<tr><th id="mag_si_vpn_th">VPN Interfaces</th><td id="mag_si_vpn">-</td></tr>
+					<tr><th id="mag_si_svc_th">Quick Links</th><td><a href="Tools_ServiceCenter.asp" style="text-decoration:underline;">Service Center</a> &nbsp;|&nbsp; <a href="Tools_TrafficStats.asp" style="text-decoration:underline;">Traffic Stats</a> &nbsp;|&nbsp; <a href="Tools_Speedtest.asp" style="text-decoration:underline;">Speedtest</a></td></tr>
+				</table>
 				</td>
 			</tr>
 	        </tbody>
@@ -1064,5 +1075,62 @@ function show_aiboard_info() {
   </tr>
 </table>
 <div id="footer"></div>
+<script>
+(function(){
+	if (typeof based_modelid === "undefined" || based_modelid !== "RT-BE58U") return;
+	var tbl = document.getElementById("magmucot_sysinfo_tbl");
+	if (!tbl) return;
+	tbl.style.display = "";
+	var isRu = ('<% nvram_get("preferred_lang"); %>' === 'RU');
+	if (isRu) {
+		document.getElementById("mag_si_title").textContent = "Расширенное состояние (Magmucot)";
+		document.getElementById("mag_si_usb_th").textContent = "USB-накопители";
+		document.getElementById("mag_si_dns_th").textContent = "DNS-сервисы";
+		document.getElementById("mag_si_vpn_th").textContent = "VPN-интерфейсы";
+		document.getElementById("mag_si_svc_th").textContent = "Быстрые ссылки";
+	}
+	var magTimer = null;
+	var magBusy = false;
+	function pollMagSysinfo() {
+		if (document.hidden || magBusy) { magTimer = setTimeout(pollMagSysinfo, 10000); return; }
+		magBusy = true;
+		$.ajax({
+			url: "/magmucot_api.cgi?action=stats_sysinfo",
+			dataType: "json",
+			timeout: 4000,
+			success: function(d) {
+				if (!d) return;
+				if (d.usb && d.usb.length) {
+					var u = [];
+					for (var i = 0; i < d.usb.length; i++) {
+						u.push(d.usb[i].path + " (" + Math.round((d.usb[i].free_kb || 0) / 1024) + " / " + Math.round((d.usb[i].total_kb || 0) / 1024) + " MB free)");
+					}
+					document.getElementById("mag_si_usb").textContent = u.join("; ");
+				} else {
+					document.getElementById("mag_si_usb").textContent = isRu ? "Не подключен" : "Not mounted";
+				}
+				if (d.dns) {
+					document.getElementById("mag_si_dns").textContent = "dnsmasq: " + (d.dns.dnsmasq ? "on" : "off") + " | stubby: " + (d.dns.stubby ? "on" : "off") + " | AdGuard Home: " + (d.dns.adguard ? "on" : "off");
+				}
+				if (d.vpn) {
+					document.getElementById("mag_si_vpn").textContent = d.vpn.length ? d.vpn.join(", ") : (isRu ? "Нет активных" : "None active");
+				}
+			},
+			complete: function() {
+				magBusy = false;
+				magTimer = setTimeout(pollMagSysinfo, 10000);
+			}
+		});
+	}
+	document.addEventListener("visibilitychange", function() {
+		if (!document.hidden && !magBusy) {
+			if (magTimer) clearTimeout(magTimer);
+			pollMagSysinfo();
+		}
+	});
+	window.addEventListener("pagehide", function() { if (magTimer) clearTimeout(magTimer); });
+	pollMagSysinfo();
+})();
+</script>
 </body>
 </html>

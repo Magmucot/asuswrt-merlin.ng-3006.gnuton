@@ -652,6 +652,14 @@ function draw_chart(data_array, ctx, pie) {
 				</tr>
 			</table>
 			<div id="tracked_connections"></div>
+			<div id="cake_diag_block" style="display:none; margin-top:16px;">
+				<table width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable">
+					<thead><tr><td colspan="2" id="cake_diag_title">CAKE / SQM Queue Diagnostics</td></tr></thead>
+					<tr><th id="cake_diag_status_th">Status</th><td id="cake_diag_status">-</td></tr>
+					<tr><th id="cake_diag_egress_th">Egress (Upload)</th><td id="cake_diag_egress">-</td></tr>
+					<tr><th id="cake_diag_ingress_th">Ingress (Download)</th><td id="cake_diag_ingress">-</td></tr>
+				</table>
+			</div>
 			<br>
 			<div class="apply_gen" style="padding-top: 25px;"><input type="button" onClick="location.href=location.href" value="<#CTL_refresh#>" class="button_gen"></div>
 		</td>
@@ -668,5 +676,62 @@ function draw_chart(data_array, ctx, pie) {
 </table>
 </form>
 <div id="footer"></div>
+<script>
+(function(){
+	if (typeof based_modelid === "undefined" || based_modelid !== "RT-BE58U" || qos_type !== 9) return;
+	var isRu = ('<% nvram_get("preferred_lang"); %>' === 'RU');
+	var block = document.getElementById("cake_diag_block");
+	if (!block) return;
+	block.style.display = "";
+	if (isRu) {
+		document.getElementById("cake_diag_title").textContent = "Диагностика очередей CAKE / SQM";
+		document.getElementById("cake_diag_status_th").textContent = "Состояние";
+		document.getElementById("cake_diag_egress_th").textContent = "Исходящий (Upload)";
+		document.getElementById("cake_diag_ingress_th").textContent = "Входящий (Download)";
+	}
+	var cakeTimer = null;
+	var cakeInFlight = false;
+	function fmtQ(q) {
+		if (!q) return isRu ? "Нет активного qdisc" : "No active qdisc";
+		var parts = [];
+		parts.push((q.qdisc || "?") + (q.ifname ? " (" + q.ifname + ")" : ""));
+		if (q.bytes !== undefined) parts.push("Bytes: " + q.bytes);
+		if (q.packets !== undefined) parts.push("Pkts: " + q.packets);
+		if (q.dropped !== undefined) parts.push("Dropped: " + q.dropped);
+		if (q.overlimits !== undefined) parts.push("Overlimits: " + q.overlimits);
+		if (q.backlog !== undefined) parts.push("Backlog: " + q.backlog);
+		if (q.ecn_marks !== undefined) parts.push("ECN: " + q.ecn_marks);
+		return parts.join(" | ");
+	}
+	function pollCake() {
+		if (document.hidden || cakeInFlight) { cakeTimer = setTimeout(pollCake, 5000); return; }
+		cakeInFlight = true;
+		$.ajax({
+			url: "/magmucot_api.cgi?action=stats_qos",
+			dataType: "json",
+			timeout: 4000,
+			success: function(d) {
+				if (!d) return;
+				var st = (d.status || "unknown") + " | FC=" + (d.fc_disable == "1" ? "off" : "on") + " | Archer=" + (d.runner_disable == "1" ? "off" : "on");
+				document.getElementById("cake_diag_status").textContent = st;
+				document.getElementById("cake_diag_egress").textContent = fmtQ(d.egress);
+				document.getElementById("cake_diag_ingress").textContent = fmtQ(d.ingress);
+			},
+			complete: function() {
+				cakeInFlight = false;
+				cakeTimer = setTimeout(pollCake, 5000);
+			}
+		});
+	}
+	document.addEventListener("visibilitychange", function() {
+		if (!document.hidden && !cakeInFlight) {
+			if (cakeTimer) clearTimeout(cakeTimer);
+			pollCake();
+		}
+	});
+	window.addEventListener("pagehide", function() { if (cakeTimer) clearTimeout(cakeTimer); });
+	pollCake();
+})();
+</script>
 </body>
 </html>
