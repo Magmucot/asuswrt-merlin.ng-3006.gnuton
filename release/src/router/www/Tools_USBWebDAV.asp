@@ -9,7 +9,7 @@
 <meta HTTP-EQUIV="Expires" CONTENT="-1">
 <link rel="shortcut icon" href="images/favicon.png">
 <link rel="icon" href="images/favicon.png">
-<title><#Web_Title#> - USB WebDAV &amp; Sync</title>
+<title><#Web_Title#> - USB WebDAV (Dufs)</title>
 <link rel="stylesheet" type="text/css" href="index_style.css">
 <link rel="stylesheet" type="text/css" href="form_style.css">
 <script type="text/javascript" src="/js/jquery.js"></script>
@@ -42,41 +42,11 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-wrap *, .mg-wrap *::before, .mg-wrap *::after {
 	box-sizing: border-box;
 }
-.mg-tabs {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 8px;
-	margin: 10px 0 14px;
-}
-.mg-tab {
-	padding: 8px 14px;
-	border: 1px solid var(--mg-border);
-	border-radius: 6px;
-	background: var(--mg-surface-alt);
-	color: var(--mg-text);
-	cursor: pointer;
-	font-size: 13px;
-	font-weight: 600;
-}
-.mg-tab.active {
-	background: var(--mg-accent);
-	border-color: var(--mg-accent);
-	color: var(--wm-on-accent, #FFFFFF);
-}
-.mg-panel { display: none; }
-.mg-panel.active { display: block; }
 .mg-card {
 	background: var(--mg-surface);
 	border: 1px solid var(--mg-border);
 	border-radius: 8px;
 	padding: 14px;
-	margin-bottom: 12px;
-}
-.mg-card-alt {
-	background: var(--mg-surface-alt);
-	border: 1px solid var(--mg-border);
-	border-radius: 8px;
-	padding: 12px;
 	margin-bottom: 12px;
 }
 .mg-card-title {
@@ -267,7 +237,8 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-msg.ok { border-color: var(--mg-ok); color: var(--mg-ok); }
 .mg-msg.err { border-color: var(--mg-danger); color: var(--mg-danger); }
 .mg-msg.warn { border-color: var(--mg-warn); color: var(--mg-warn); }
-.mg-link { color: var(--mg-accent); text-decoration: underline; }
+.mg-link { color: var(--mg-text); text-decoration: underline; text-underline-offset: 3px; }
+.mg-related { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 14px; }
 .mg-subdivider {
 	border-top: 1px solid var(--mg-border);
 	margin: 14px 0;
@@ -287,7 +258,6 @@ html[data-webui-variant="light"] .mg-wrap {
 	.mg-form-grid { grid-template-columns: 1fr; }
 	.mg-input, .mg-select { max-width: 100%; }
 	.mg-btn-row .mg-btn { flex: 1 1 auto; text-align: center; }
-	.mg-tabs .mg-tab { flex: 1 1 45%; text-align: center; }
 }
 </style>
 <script>
@@ -308,25 +278,20 @@ function safeHttpUrl(u) {
 }
 
 var mgState = {
-	activeTab: 'webdav',
 	volumes: [],
 	webdavPort: 9443,
 	webdavUrl: '',
 	canStartWebdav: false,
-	syncPort: 8384,
-	syncUrl: '',
 	oneTimePass: '',
 	inFlight: {},
 	xhrs: {},
-	runJob: null,
-	runTimer: null,
 	pollTimer: null,
 	backoffMs: 0,
 	destroyed: false
 };
 
 function applyI18n() {
-	document.title = tr('USB WebDAV & File Sync', 'USB WebDAV и синхронизация');
+	document.title = 'USB WebDAV (Dufs)';
 	var nodes = document.querySelectorAll('[data-en]');
 	for (var i = 0; i < nodes.length; i++) {
 		var el = nodes[i];
@@ -436,25 +401,6 @@ function apiPost(key, params, cb) {
 	});
 }
 
-function switchTab(tab) {
-	mgState.activeTab = tab;
-	clearTimeout(mgState.pollTimer);
-	mgState.backoffMs = 0;
-	scheduleRunPoll();
-	var tabs = document.querySelectorAll('.mg-tab');
-	for (var i = 0; i < tabs.length; i++) {
-		var t = tabs[i].getAttribute('data-tab');
-		tabs[i].className = 'mg-tab' + (t === tab ? ' active' : '');
-	}
-	document.getElementById('panel_webdav').className = 'mg-panel' + (tab === 'webdav' ? ' active' : '');
-	document.getElementById('panel_sync').className = 'mg-panel' + (tab === 'sync' ? ' active' : '');
-	if (tab === 'webdav') {
-		refreshWebdav();
-	} else {
-		refreshSync();
-	}
-}
-
 function validSharePath(p) {
 	var s = String(p || '').trim();
 	if (!s || s === '/' || s.length > 255) return false;
@@ -500,7 +446,6 @@ function loadWebdavStatus(startMessage) {
 			if (known && data.enabled && data.running) showMsg('wd_msg', 'ok', startMessage);
 			else showMsg('wd_msg', 'err', tr('Could not confirm WebDAV startup. Check the share and logs.', 'Запуск WebDAV не подтверждён. Проверьте общую папку и журнал.'));
 		}
-		if (mgState.activeTab !== 'webdav') return;
 		mgState.backoffMs = (err || !data || data.ok === false) ? Math.min(Math.max(mgState.backoffMs * 2, 10000), 60000) : 0;
 		schedulePoll();
 		if (err) {
@@ -818,301 +763,6 @@ function refreshWebdav() {
 	loadWebdavLogs();
 }
 
-/* ----- Syncthing & rclone ----- */
-
-function loadSyncStatus() {
-	apiGet('sync_status', { action: 'sync_status' }, function(err, data) {
-		if (mgState.activeTab !== 'sync') return;
-		mgState.backoffMs = (err || !data || data.ok === false) ? Math.min(Math.max(mgState.backoffMs * 2, 10000), 60000) : 0;
-		schedulePoll();
-		if (err) {
-			showMsg('sync_msg', 'err', tr('Failed to load sync status: ', 'Не удалось получить статус синхронизации: ') + err);
-			return;
-		}
-		if (!data || data.ok === false) {
-			showMsg('sync_msg', 'warn', (data && data.error) || tr('Sync helper unavailable.', 'Сервис синхронизации недоступен.'));
-			return;
-		}
-		var st = data.syncthing || data;
-		var stInstalled = Boolean(st.installed || data.syncthing_installed);
-		var stRunning = Boolean(st.running || data.syncthing_running);
-		var rcInstalled = Boolean((data.rclone && data.rclone.installed) || data.rclone_installed);
-		var port = parseInt(st.port || data.syncthing_port || 8384, 10);
-		if (isNaN(port) || port < 1024 || port > 65535) port = 8384;
-		mgState.syncPort = port;
-		if (!document.activeElement || document.activeElement.id !== 'sync_port_input') {
-			$('#sync_port_input').val(String(port));
-		}
-		var lanIp = data.lan_ip || st.lan_ip || LAN_IP || '';
-		var guiUrl = safeHttpUrl(st.url || (lanIp ? ('http://' + lanIp + ':' + port + '/') : ''));
-		mgState.syncUrl = guiUrl;
-
-		setWebdavStatusBadge('st_installed', stInstalled, tr('Installed', 'Установлен'), tr('Not installed', 'Не установлен'));
-		setWebdavStatusBadge('st_running', stRunning, tr('Running', 'Запущен'), tr('Stopped', 'Остановлен'));
-		setWebdavStatusBadge('rc_installed', rcInstalled, tr('Installed', 'Установлен'), tr('Not installed', 'Не установлен'));
-		if (guiUrl) {
-			$('#st_url_wrap').html('<a class="mg-link mg-mono" href="' + escHtml(guiUrl) + '" target="_blank" rel="noopener noreferrer">' + escHtml(guiUrl) + '</a>');
-		} else {
-			$('#st_url_wrap').text('—');
-		}
-		$('#st_install_hint').toggle(!stInstalled);
-		$('#rc_install_hint').toggle(!rcInstalled);
-		$('#st_start_btn').prop('disabled', !stInstalled || stRunning);
-		$('#st_stop_btn').prop('disabled', !stInstalled || !stRunning);
-
-		var rc = data.rclone || {};
-		renderSyncJobs(rc.jobs || data.jobs || [], rc.last_status);
-		var errs = data.errors || (data.rclone && data.rclone.errors) || [];
-		renderSyncErrors(errs);
-	});
-}
-
-function loadSyncRemotes() {
-	apiGet('sync_remotes', { action: 'sync_remotes' }, function(err, data) {
-		if (err || !data || data.ok === false) return;
-		var remotes = data.remotes || [];
-		if (!Array.isArray(remotes)) remotes = [];
-		var html = '';
-		for (var i = 0; i < remotes.length; i++) {
-			var r = String(remotes[i] || '').trim();
-			if (r) {
-				if (r.charAt(r.length - 1) !== ':') r += ':';
-				html += '<option value="' + escHtml(r) + '"></option>';
-			}
-		}
-		$('#rc_remote_list').html(html);
-	});
-}
-
-function loadSyncLogs() {
-	var target = $('#sync_log_target').val() || 'rclone';
-	if (!/^(rclone|syncthing|errors)$/.test(target)) return;
-	$('#sync_logs').text('…');
-	apiGet('sync_logs_' + target, { action: 'sync_logs', target: target }, function(err, data, raw) {
-		if ($('#sync_log_target').val() !== target) return;
-		if (err) { $('#sync_logs').text(err); return; }
-		var txt = '';
-		if (data) {
-			if (Array.isArray(data.logs)) txt = data.logs.join('\n');
-			else if (typeof data.logs === 'string') txt = data.logs;
-			else if (typeof data.output === 'string') txt = data.output;
-			else if (data.ok === false) txt = data.error || '';
-		} else {
-			txt = String(raw || '');
-		}
-		$('#sync_logs').text(txt || tr('(no log entries)', '(записей журнала нет)'));
-	});
-}
-
-function renderSyncJobs(jobs, last) {
-	// last_status is global, not the result of every configured job.
-	var summary = last && last.job_id ? last.job_id + ': ' + last.status + ' (' + last.exit_code + ') ' + (last.timestamp || '') : '—';
-	$('#rc_last').text(summary);
-	var tbody = $('#rc_jobs_body');
-	if (!Array.isArray(jobs) || jobs.length === 0) {
-		tbody.html('<tr><td colspan="7" class="mg-muted">' + escHtml(tr('No rclone jobs configured.', 'Задания rclone не настроены.')) + '</td></tr>');
-		return;
-	}
-	var html = '';
-	for (var i = 0; i < jobs.length; i++) {
-		var j = jobs[i] || {};
-		var id = j.id || '';
-		var latest = last && last.job_id === id ? last : null;
-		var statusTxt = latest ? latest.status : '—';
-		var errTxt = latest && latest.error;
-		var statusHtml = escHtml(statusTxt);
-		if (errTxt) {
-			statusHtml += '<div class="mg-danger mg-mono">' + escHtml(errTxt) + '</div>';
-		}
-		var bw = (j.bwlimit_kbps && String(j.bwlimit_kbps) !== '0') ? (String(j.bwlimit_kbps) + ' KB/s') : tr('Unlimited', 'Без лимита');
-		html += '<tr>' +
-			'<td class="mg-mono">' + escHtml(id) + '</td>' +
-			'<td class="mg-mono">' + escHtml(j.source_path || '') + '</td>' +
-			'<td class="mg-mono">' + escHtml(j.remote_dest || '') + '</td>' +
-			'<td class="mg-mono">' + escHtml(j.schedule_cron || '') + '</td>' +
-			'<td>' + escHtml(bw) + '</td>' +
-			'<td>' + statusHtml + '</td>' +
-			'<td><div class="mg-inline-row">' +
-				'<button type="button" class="mg-btn mg-btn-sm rc-run-job" data-id="' + escHtml(id) + '">' + escHtml(tr('Run Now', 'Запустить')) + '</button>' +
-				'<button type="button" class="mg-btn mg-btn-sm mg-btn-danger rc-del-job" data-id="' + escHtml(id) + '">' + escHtml(tr('Delete', 'Удалить')) + '</button>' +
-			'</div></td>' +
-			'</tr>';
-	}
-	tbody.html(html);
-	setRunBusy(!!mgState.runJob || !!mgState.inFlight.sync_job);
-}
-
-function renderSyncErrors(errs) {
-	if (!Array.isArray(errs) || errs.length === 0) {
-		$('#sync_errors_wrap').hide();
-		return;
-	}
-	$('#sync_errors_wrap').show();
-	var lines = [];
-	for (var i = 0; i < errs.length; i++) {
-		lines.push(typeof errs[i] === 'string' ? errs[i] : JSON.stringify(errs[i]));
-	}
-	$('#sync_errors').text(lines.join('\n'));
-}
-
-function onSyncStartStop(action) {
-	clearMsg('sync_msg');
-	apiPost('sync_act', { action: action }, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('sync_msg', 'err', (data && data.error) || err || tr('Operation failed.', 'Операция не выполнена.'));
-			return;
-		}
-		showMsg('sync_msg', 'ok', action === 'sync_start'
-			? tr('Syncthing started.', 'Syncthing запущен.')
-			: tr('Syncthing stopped.', 'Syncthing остановлен.'));
-		loadSyncStatus();
-	});
-}
-
-function onSyncSavePort() {
-	clearMsg('sync_msg');
-	var p = parseInt($.trim($('#sync_port_input').val()), 10);
-	if (isNaN(p) || p < 1024 || p > 65535) {
-		showMsg('sync_msg', 'err', tr('Port must be between 1024 and 65535.', 'Порт должен быть в диапазоне 1024–65535.'));
-		return;
-	}
-	apiPost('sync_cfg', { action: 'sync_set_port', port: String(p) }, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('sync_msg', 'err', (data && data.error) || err || tr('Failed to save port.', 'Не удалось сохранить порт.'));
-			return;
-		}
-		showMsg('sync_msg', 'ok', tr('Syncthing GUI port saved.', 'Порт GUI Syncthing сохранён.'));
-		loadSyncStatus();
-	});
-}
-
-function validRemote(dest) {
-	if (!/^[A-Za-z0-9_.][A-Za-z0-9_.-]*:/.test(dest) || dest.length > 256 ||
-		/[\x00-\x1f\x7f|;&\x60$"']/.test(dest)) return false;
-	return !/(^|\/)\.\.(\/|$)/.test(dest.slice(dest.indexOf(':') + 1));
-}
-
-function onAddJob() {
-	if (mgState.runJob) return;
-	clearMsg('sync_msg');
-	var id = $.trim($('#rc_job_id').val());
-	var source = $.trim($('#rc_job_src').val());
-	var remote = $.trim($('#rc_job_remote').val());
-	var cron = $.trim($('#rc_job_cron').val());
-	var bw = $.trim($('#rc_job_bw').val() || '0');
-	if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) {
-		showMsg('sync_msg', 'err', tr('Job ID must be 1–32 letters, digits, _ or -.', 'ID задания: 1–32 символа (латиница, цифры, _ или -).'));
-		return;
-	}
-	if (!validSharePath(source)) {
-		showMsg('sync_msg', 'err', tr('Source path must be under /tmp/mnt/VOLUME/FOLDER.', 'Путь источника должен начинаться с /tmp/mnt/VOLUME/FOLDER.'));
-		return;
-	}
-	if (!validRemote(remote)) {
-		showMsg('sync_msg', 'err', tr('Enter a valid remote destination (e.g. remote:bucket/path).', 'Укажите корректный удалённый путь (например, remote:bucket/path).'));
-		return;
-	}
-	if (cron.split(/ +/).length !== 5 || !/^[0-9*\/,\- ]{1,64}$/.test(cron)) {
-		showMsg('sync_msg', 'err', tr('Enter five cron fields, e.g. 0 3 * * *.', 'Укажите пять полей cron, например 0 3 * * *.'));
-		return;
-	}
-	var bwNum = parseInt(bw, 10);
-	if (!/^[0-9]+$/.test(bw) || bwNum < 0 || bwNum > 1048576) {
-		showMsg('sync_msg', 'err', tr('Bandwidth limit must be 0–1048576 KB/s.', 'Лимит скорости: 0–1048576 КБ/с.'));
-		return;
-	}
-	apiPost('sync_job', {
-		action: 'sync_add_job',
-		id: id,
-		source: source,
-		remote: remote,
-		cron: cron,
-		bwlimit: String(bwNum)
-	}, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('sync_msg', 'err', (data && data.error) || err || tr('Failed to add job.', 'Не удалось добавить задание.'));
-			return;
-		}
-		$('#rc_job_id').val('');
-		$('#rc_job_src').val('');
-		$('#rc_job_remote').val('');
-		$('#rc_job_bw').val('0');
-		showMsg('sync_msg', 'ok', tr('Backup job added.', 'Задание резервного копирования добавлено.'));
-		loadSyncStatus();
-	});
-}
-
-function setRunBusy(active) {
-	$('.rc-run-job, .rc-del-job, #rc_add_job_btn').prop('disabled', active);
-}
-
-function scheduleRunPoll() {
-	clearTimeout(mgState.runTimer);
-	if (!mgState.runJob || mgState.activeTab !== 'sync' || mgState.destroyed || document.hidden) return;
-	mgState.runTimer = setTimeout(function() {
-		var job = mgState.runJob;
-		if (!job || mgState.activeTab !== 'sync' || mgState.destroyed || document.hidden) return;
-		apiGet('rc_job_status', { action: 'job_status', job_id: job.id }, function(err, d) {
-			if (job !== mgState.runJob) return;
-			if (err) {
-				job.delay = Math.min(job.delay * 2, 30000);
-				showMsg('sync_msg', 'warn', tr('Waiting for job status: ', 'Ожидание результата задания: ') + job.name);
-				scheduleRunPoll();
-				return;
-			}
-			job.delay = 3000;
-			if (d && d.ok !== false && d.state === 'running') { scheduleRunPoll(); return; }
-			mgState.runJob = null;
-			setRunBusy(false);
-			if (!d || d.ok === false || d.state !== 'ok') {
-				showMsg('sync_msg', 'err', tr('Job failed: ', 'Ошибка задания: ') + job.name + ' ' + ((d && (d.error || d.log)) || ''));
-			} else {
-				showMsg('sync_msg', 'ok', tr('Job completed: ', 'Задание выполнено: ') + job.name);
-			}
-			if (mgState.activeTab === 'sync' && !document.hidden) {
-				loadSyncStatus();
-				loadSyncLogs();
-			}
-		});
-	}, mgState.runJob.delay);
-}
-
-function onRunJob(id) {
-	if (mgState.runJob || mgState.inFlight.sync_job || !/^[A-Za-z0-9_-]{1,32}$/.test(id)) return;
-	setRunBusy(true);
-	showMsg('sync_msg', 'warn', tr('Starting job: ', 'Запуск задания: ') + id);
-	apiPost('sync_job', { action: 'sync_run_job_start', id: id }, function(err, data) {
-		if (err || !data || data.ok !== true || !data.job_id) {
-			setRunBusy(false);
-			showMsg('sync_msg', 'err', (data && data.error) || err || tr('Failed to start job.', 'Не удалось запустить задание.'));
-			return;
-		}
-		mgState.runJob = { id: data.job_id, name: id, delay: 3000 };
-		showMsg('sync_msg', 'warn', tr('Job in progress: ', 'Задание выполняется: ') + id);
-		scheduleRunPoll();
-	});
-}
-
-function onDelJob(id) {
-	if (mgState.runJob || !/^[A-Za-z0-9_-]{1,32}$/.test(id)) return;
-	if (!confirm(tr('Delete rclone job "', 'Удалить задание rclone "') + id + '"?')) return;
-	clearMsg('sync_msg');
-	apiPost('sync_job', { action: 'sync_del_job', id: id }, function(err, data) {
-		if (err || (data && data.ok === false)) {
-			showMsg('sync_msg', 'err', (data && data.error) || err || tr('Failed to delete job.', 'Не удалось удалить задание.'));
-			return;
-		}
-		showMsg('sync_msg', 'ok', tr('Job deleted.', 'Задание удалено.'));
-		loadSyncStatus();
-	});
-}
-
-function refreshSync() {
-	loadSyncStatus();
-	loadSyncRemotes();
-	loadSyncLogs();
-}
-
 function schedulePoll() {
 	if (mgState.pollTimer) {
 		clearTimeout(mgState.pollTimer);
@@ -1122,18 +772,13 @@ function schedulePoll() {
 	var delay = mgState.backoffMs > 0 ? mgState.backoffMs : 10000;
 	mgState.pollTimer = setTimeout(function() {
 		if (mgState.destroyed || document.hidden) return;
-		if (mgState.activeTab === 'webdav') {
-			loadWebdavStatus();
-		} else {
-			loadSyncStatus();
-		}
+		loadWebdavStatus();
 	}, delay);
 }
 
 function cleanup() {
 	mgState.destroyed = true;
 	allowWebdavStart(false);
-	clearTimeout(mgState.runTimer);
 	hideOneTimePassword();
 	$('#wd_new_pass').val('');
 	if (mgState.pollTimer) {
@@ -1148,7 +793,6 @@ function cleanup() {
 }
 
 function bindEvents() {
-	$('.mg-tab').on('click', function() { switchTab($(this).attr('data-tab')); });
 	$('#wd_volume').on('change', updateSharePreview);
 	$('#wd_folder').on('input', updateSharePreview);
 	$('#wd_enable_btn').on('click', onWebdavEnable);
@@ -1173,42 +817,27 @@ function bindEvents() {
 	$('#wd_logs_btn').on('click', loadWebdavLogs);
 	$('#wd_users_body').on('click', '.wd-del-user', function() { onWebdavDelUser($(this).attr('data-user')); });
 
-	$('#st_start_btn').on('click', function() { onSyncStartStop('sync_start'); });
-	$('#st_stop_btn').on('click', function() { onSyncStartStop('sync_stop'); });
-	$('#st_save_port_btn').on('click', onSyncSavePort);
-	$('#rc_cron_preset').on('change', function() {
-		var v = $(this).val();
-		if (v) $('#rc_job_cron').val(v);
-	});
-	$('#rc_add_job_btn').on('click', onAddJob);
-	$('#rc_jobs_body').on('click', '.rc-run-job', function() { onRunJob($(this).attr('data-id')); });
-	$('#rc_jobs_body').on('click', '.rc-del-job', function() { onDelJob($(this).attr('data-id')); });
-	$('#sync_refresh_btn').on('click', refreshSync);
-	$('#sync_logs_btn').on('click', loadSyncLogs);
-	$('#sync_log_target').on('change', loadSyncLogs);
-
 	document.addEventListener('visibilitychange', function() {
 		if (document.hidden) {
 			clearTimeout(mgState.pollTimer);
-			clearTimeout(mgState.runTimer);
 		} else if (!mgState.destroyed) {
-			if (mgState.activeTab === 'webdav') loadWebdavStatus();
-			else loadSyncStatus();
-			scheduleRunPoll();
+			loadWebdavStatus();
 		}
 	});
 	window.addEventListener('pagehide', cleanup);
 	window.addEventListener('pageshow', function(event) {
 		if (!event.persisted) return;
 		mgState.destroyed = false;
-		setRunBusy(!!mgState.runJob);
-		if (mgState.activeTab === 'webdav') refreshWebdav();
-		else refreshSync();
-		scheduleRunPoll();
+		refreshWebdav();
 	});
 }
 
 function initial() {
+	if (typeof based_modelid === 'undefined' || based_modelid !== 'RT-BE58U' ||
+		typeof usb_support === 'undefined' || !usb_support || typeof re_mode === 'undefined' || re_mode == '1') {
+		location.replace('/index.asp');
+		return;
+	}
 	show_menu();
 	applyI18n();
 	bindEvents();
@@ -1242,16 +871,14 @@ function initial() {
                   <td valign="top">
                     <div class="mg-wrap">
                       <div>&nbsp;</div>
-                      <div class="formfonttitle" data-en="USB WebDAV &amp; File Sync" data-ru="USB WebDAV и синхронизация">USB WebDAV &amp; File Sync</div>
+                      <div class="formfonttitle">USB WebDAV (Dufs)</div>
                       <div style="margin:10px 0 10px 5px;" class="splitLine"></div>
-
-                      <div class="mg-tabs" role="tablist">
-                        <button type="button" class="mg-tab active" data-tab="webdav" data-en="HTTPS WebDAV (Dufs 0.47.0)" data-ru="HTTPS WebDAV (Dufs 0.47.0)">HTTPS WebDAV (Dufs 0.47.0)</button>
-                        <button type="button" class="mg-tab" data-tab="sync" data-en="Syncthing &amp; rclone Backup" data-ru="Syncthing и резервное копирование rclone">Syncthing &amp; rclone Backup</button>
-                      </div>
-
-                      <!-- ==================== TAB 1: WEBDAV ==================== -->
-                      <div id="panel_webdav" class="mg-panel active">
+                      <div id="wd_content">
+                        <div class="mg-related">
+                          <a class="mg-link" href="Tools_Syncthing.asp">Syncthing</a>
+                          <a class="mg-link" href="Tools_Rclone.asp">rclone</a>
+                          <a class="mg-link" href="Tools_ServiceCenter.asp#usb-webdav" data-en="Service Center" data-ru="Центр сервисов">Service Center</a>
+                        </div>
                         <div class="mg-banner">
                           <strong data-en="LAN-only access:" data-ru="Только из локальной сети (LAN):">LAN-only access:</strong>
                           <span data-en="Dufs 0.47.0 binds strictly to the router LAN IP. Never forward this port from WAN — use a VPN (WireGuard, AmneziaWG, Tailscale, or NetBird) for remote access." data-ru="Dufs 0.47.0 привязан только к LAN IP роутера. Никогда не пробрасывайте этот порт из WAN — используйте VPN (WireGuard, AmneziaWG, Tailscale или NetBird) для удалённого доступа.">Dufs 0.47.0 binds strictly to the router LAN IP. Never forward this port from WAN — use a VPN (WireGuard, AmneziaWG, Tailscale, or NetBird) for remote access.</span>
@@ -1384,137 +1011,11 @@ function initial() {
                             <div class="mg-subdivider"></div>
                             <div class="mg-card-title">
                               <span data-en="WebDAV Logs" data-ru="Журнал WebDAV">WebDAV Logs</span>
-                              <button type="button" id="wd_logs_btn" class="mg-btn mg-btn-sm" data-en="Refresh Logs" data-ru="Обновить журнал">Refresh Logs</button>
+                              <button type="button" id="wd_logs_btn" class="mg-btn mg-btn-sm" data-en="Refresh logs" data-ru="Обновить журнал">Refresh Logs</button>
                             </div>
                             <pre id="wd_logs" class="mg-log mg-mono">—</pre>
                           </div>
                         </details>
-                      </div>
-
-                      <!-- ==================== TAB 2: SYNCTHING & RCLONE ==================== -->
-                      <div id="panel_sync" class="mg-panel">
-                        <div class="mg-banner">
-                          <strong data-en="Optional USB packages:" data-ru="Опциональные USB-пакеты:">Optional USB packages:</strong>
-                          <span data-en="Syncthing and rclone are installed via Service Center on a USB drive. Syncthing DB and rclone logs stay on USB/tmpfs (never on JFFS) to conserve RT-BE58U flash. Syncthing GUI binds strictly to LAN." data-ru="Syncthing и rclone устанавливаются через Центр сервисов на USB-накопитель. База данных Syncthing и журналы rclone хранятся на USB/tmpfs (не на JFFS) для экономии flash-памяти RT-BE58U. Веб-интерфейс Syncthing доступен только в LAN.">Syncthing and rclone are installed via Service Center on a USB drive. Syncthing DB and rclone logs stay on USB/tmpfs (never on JFFS) to conserve RT-BE58U flash. Syncthing GUI binds strictly to LAN.</span>
-                        </div>
-
-                        <div id="sync_msg" class="mg-msg" role="status" aria-live="polite"></div>
-
-                        <div class="mg-card">
-                          <div class="mg-card-title">
-                            <span data-en="Syncthing" data-ru="Syncthing">Syncthing</span>
-                            <button type="button" id="sync_refresh_btn" class="mg-btn mg-btn-sm" data-en="Refresh" data-ru="Обновить">Refresh</button>
-                          </div>
-                          <div class="mg-grid">
-                            <div class="mg-stat">
-                              <div class="mg-stat-label" data-en="Syncthing Package" data-ru="Пакет Syncthing">Syncthing Package</div>
-                              <div class="mg-stat-val" id="st_installed">—</div>
-                            </div>
-                            <div class="mg-stat">
-                              <div class="mg-stat-label" data-en="Status" data-ru="Состояние">Status</div>
-                              <div class="mg-stat-val" id="st_running">—</div>
-                            </div>
-                            <div class="mg-stat">
-                              <div class="mg-stat-label" data-en="LAN Web GUI" data-ru="LAN веб-интерфейс">LAN Web GUI</div>
-                              <div class="mg-stat-val" id="st_url_wrap">—</div>
-                            </div>
-                            <div class="mg-stat">
-                              <div class="mg-stat-label" data-en="rclone Package" data-ru="Пакет rclone">rclone Package</div>
-                              <div class="mg-stat-val" id="rc_installed">—</div>
-                            </div>
-                          </div>
-                          <div id="st_install_hint" class="mg-muted" style="margin-top:8px;display:none;">
-                            <span data-en="Syncthing is not installed." data-ru="Syncthing не установлен.">Syncthing is not installed.</span>
-                            <a class="mg-link" href="Tools_ServiceCenter.asp" data-en="Install via Service Center" data-ru="Установить через Центр сервисов">Install via Service Center</a>
-                          </div>
-                          <div id="rc_install_hint" class="mg-muted" style="margin-top:4px;display:none;">
-                            <span data-en="rclone is not installed." data-ru="rclone не установлен.">rclone is not installed.</span>
-                            <a class="mg-link" href="Tools_ServiceCenter.asp" data-en="Install via Service Center" data-ru="Установить через Центр сервисов">Install via Service Center</a>
-                          </div>
-                          <div class="mg-subdivider"></div>
-                          <div class="mg-inline-row">
-                            <button type="button" id="st_start_btn" class="mg-btn mg-btn-primary" data-en="Start Syncthing" data-ru="Запустить Syncthing">Start Syncthing</button>
-                            <button type="button" id="st_stop_btn" class="mg-btn" data-en="Stop Syncthing" data-ru="Остановить Syncthing">Stop Syncthing</button>
-                            <label for="sync_port_input" class="mg-muted" data-en="GUI Port:" data-ru="Порт GUI:">GUI Port:</label>
-                            <input type="number" id="sync_port_input" class="mg-input mg-input-sm" min="1024" max="65535" value="8384" />
-                            <button type="button" id="st_save_port_btn" class="mg-btn" data-en="Save Port" data-ru="Сохранить порт">Save Port</button>
-                          </div>
-                        </div>
-
-                        <div class="mg-card">
-                          <div class="mg-card-title" data-en="rclone Scheduled Backup Jobs" data-ru="Задания резервного копирования rclone">rclone Scheduled Backup Jobs</div>
-                          <div class="mg-muted"><span data-en="Last run:" data-ru="Последний запуск:">Last run:</span> <span id="rc_last" class="mg-mono">—</span></div>
-                          <div class="mg-table-wrap">
-                            <table class="mg-table">
-                              <thead>
-                                <tr>
-                                  <th data-en="ID" data-ru="ID">ID</th>
-                                  <th data-en="Source" data-ru="Источник">Source</th>
-                                  <th data-en="Remote" data-ru="Назначение">Remote</th>
-                                  <th data-en="Cron" data-ru="Расписание">Cron</th>
-                                  <th data-en="Limit" data-ru="Лимит">Limit</th>
-                                  <th data-en="Last Status / Error" data-ru="Статус / ошибка">Last Status / Error</th>
-                                  <th data-en="Actions" data-ru="Действия">Actions</th>
-                                </tr>
-                              </thead>
-                              <tbody id="rc_jobs_body">
-                                <tr><td colspan="7" class="mg-muted">—</td></tr>
-                              </tbody>
-                            </table>
-                          </div>
-
-                          <div class="mg-subdivider"></div>
-                          <div style="font-weight:700;margin-bottom:8px;" data-en="Add rclone Job" data-ru="Добавить задание rclone">Add rclone Job</div>
-                          <div class="mg-form-grid">
-                            <label for="rc_job_id" data-en="Job ID" data-ru="ID задания">Job ID</label>
-                            <input type="text" id="rc_job_id" class="mg-input mg-input-sm" maxlength="32" data-ph-en="photos_daily" data-ph-ru="photos_daily" placeholder="photos_daily" />
-
-                            <label for="rc_job_src" data-en="Source (/tmp/mnt/...)" data-ru="Источник (/tmp/mnt/...)">Source (/tmp/mnt/...)</label>
-                            <input type="text" id="rc_job_src" class="mg-input" maxlength="255" data-ph-en="/tmp/mnt/USB/Photos" data-ph-ru="/tmp/mnt/USB/Photos" placeholder="/tmp/mnt/USB/Photos" />
-
-                            <label for="rc_job_remote" data-en="Remote Destination" data-ru="Удалённое назначение">Remote Destination</label>
-                            <div>
-                              <input type="text" id="rc_job_remote" class="mg-input" list="rc_remote_list" maxlength="256" data-ph-en="remote:bucket/folder" data-ph-ru="remote:bucket/folder" placeholder="remote:bucket/folder" />
-                              <datalist id="rc_remote_list"></datalist>
-                            </div>
-
-                            <label for="rc_job_cron" data-en="Cron Schedule" data-ru="Расписание (cron)">Cron Schedule</label>
-                            <div class="mg-inline-row">
-                              <input type="text" id="rc_job_cron" class="mg-input mg-input-sm" maxlength="64" value="0 3 * * *" />
-                              <select id="rc_cron_preset" class="mg-select mg-input-sm">
-                                <option value="" data-en="Preset…" data-ru="Шаблон…">Preset…</option>
-                                <option value="0 3 * * *" data-en="Daily 03:00" data-ru="Ежедневно 03:00">Daily 03:00</option>
-                                <option value="0 */6 * * *" data-en="Every 6h" data-ru="Каждые 6 ч">Every 6h</option>
-                                <option value="0 4 * * 0" data-en="Weekly Sun 04:00" data-ru="Еженедельно Вс 04:00">Weekly Sun 04:00</option>
-                              </select>
-                            </div>
-
-                            <label for="rc_job_bw" data-en="Bandwidth Limit (KB/s, 0=none)" data-ru="Лимит скорости (КБ/с, 0=без лимита)">Bandwidth Limit (KB/s, 0=none)</label>
-                            <input type="number" id="rc_job_bw" class="mg-input mg-input-sm" min="0" max="1048576" value="0" />
-                          </div>
-                          <div class="mg-btn-row">
-                            <button type="button" id="rc_add_job_btn" class="mg-btn mg-btn-primary" data-en="Add Job" data-ru="Добавить задание">Add Job</button>
-                          </div>
-                        </div>
-
-                        <div id="sync_errors_wrap" class="mg-card-alt" style="display:none;">
-                          <div class="mg-card-title mg-danger" data-en="Recent Error History" data-ru="История последних ошибок">Recent Error History</div>
-                          <pre id="sync_errors" class="mg-log mg-mono"></pre>
-                        </div>
-
-                        <div class="mg-card">
-                          <div class="mg-card-title">
-                            <span data-en="Sync Logs" data-ru="Журнал синхронизации">Sync Logs</span>
-                            <label for="sync_log_target" data-en="Log:" data-ru="Журнал:">Log:</label>
-                            <select class="mg-select" id="sync_log_target">
-                              <option value="rclone">rclone</option>
-                              <option value="syncthing">Syncthing</option>
-                              <option value="errors" data-en="rclone errors" data-ru="Ошибки rclone">rclone errors</option>
-                            </select>
-                            <button type="button" id="sync_logs_btn" class="mg-btn mg-btn-sm" data-en="Refresh Logs" data-ru="Обновить журнал">Refresh Logs</button>
-                          </div>
-                          <pre id="sync_logs" class="mg-log mg-mono">—</pre>
-                        </div>
                       </div>
                     </div>
                   </td>

@@ -1171,6 +1171,13 @@ ifneq ($(BUILD_NAME),RT-BE58U)
 	rm -rf $(INSTALLDIR)/www/Tools_TrafficStats.asp
 	rm -rf $(INSTALLDIR)/www/Tools_Speedtest.asp
 	rm -rf $(INSTALLDIR)/www/Tools_USBWebDAV.asp
+	rm -f $(INSTALLDIR)/www/Tools_AmneziaWG.asp
+	rm -f $(INSTALLDIR)/www/Tools_Syncthing.asp
+	rm -f $(INSTALLDIR)/www/Tools_Rclone.asp
+	rm -f $(INSTALLDIR)/www/Tools_Tailscale.asp
+	rm -f $(INSTALLDIR)/www/Tools_NetBird.asp
+	rm -f $(INSTALLDIR)/www/js/magmucot-sync.js
+	rm -f $(INSTALLDIR)/www/js/magmucot-vpn.js
 	rm -rf $(INSTALLDIR)/www/Tools_ThreatGuard.asp
 	rm -rf $(INSTALLDIR)/www/Tools_Notifications.asp
 endif

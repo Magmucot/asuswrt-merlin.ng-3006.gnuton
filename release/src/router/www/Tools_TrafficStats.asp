@@ -238,8 +238,8 @@ var tsState = {
 };
 
 function applyStaticI18n() {
-	document.title = tr('Traffic Stats', 'Статистика трафика');
-	$('#mag_page_title').text(tr('Tools - Traffic Stats', 'Инструменты — Статистика трафика'));
+	document.title = tr('Traffic Stats', 'Статистика трафика') + ' · vnStat 2';
+	$('#mag_page_title').text(tr('Traffic Stats and vnStat 2', 'Статистика трафика и vnStat 2'));
 	$('#mag_intro').text(tr(
 		'Live interface throughput, active LAN devices from ARP, and optional vnStat 2 historical charts.',
 		'Текущая загрузка интерфейсов, активные устройства LAN из ARP и опциональные графики истории vnStat 2.'
@@ -277,11 +277,11 @@ function applyStaticI18n() {
 	$('#ts_th_ti_total').text(tr('Total', 'Всего'));
 	$('#ts_th_td_date').text(tr('Date', 'Дата'));
 	$('#ts_th_td_total').text(tr('Total', 'Всего'));
-	$('#ts_vn_missing').html(
-		escHtml(tr('vnStat 2 is not installed on USB storage. Install it from ', 'vnStat 2 не установлен на USB-накопитель. Установите его в ')) +
-		'<a href="Tools_ServiceCenter.asp">' + escHtml(tr('Service Center', 'Центре сервисов')) + '</a>' +
-		escHtml(tr(' to keep hourly, daily, and monthly traffic history.', ' для сохранения истории трафика по часам, дням и месяцам.'))
-	);
+	$('#ts_vn_service').text(tr('Service Center', 'Центр сервисов'));
+	$('#ts_vn_missing').text(tr(
+		'vnStat 2 not found. Check USB storage, Entware and the package in Service Center.',
+		'vnStat 2 не найден. Проверьте USB-накопитель, Entware и состояние пакета в Центре сервисов.'
+	));
 }
 
 function showError(msg) {
@@ -648,8 +648,14 @@ function onVisibilityChange() {
 }
 
 function initial() {
+	if (based_modelid != 'RT-BE58U' || re_mode == '1') {
+		location.replace('/index.asp');
+		return;
+	}
 	show_menu();
 	applyStaticI18n();
+	// Move the history panel once, before live counters and ARP rows change height.
+	if (window.location.hash === '#vnstat') $('#ts_vn_panel').insertBefore('#ts_iface_panel');
 	$('#ts_btn_refresh').on('click', fetchTraffic);
 	$('.mag-tab[data-vntab]').on('click', function () {
 		tsState.vnTab = this.getAttribute('data-vntab');
@@ -714,7 +720,7 @@ function initial() {
                         <span class="mag-muted" id="ts_updated"></span>
                       </div>
 
-                      <div class="mag-panel">
+                      <div class="mag-panel" id="ts_iface_panel">
                         <div class="mag-panel-head"><h3 id="ts_iface_title">Live Interface Counters</h3></div>
                         <div class="mag-table-wrap">
                           <table class="mag-table">
@@ -750,9 +756,10 @@ function initial() {
                         </div>
                       </div>
 
-                      <div class="mag-panel">
+                      <div class="mag-panel" id="ts_vn_panel">
                         <div class="mag-panel-head">
                           <h3 id="ts_vn_title">Historical Statistics (vnStat 2)</h3>
+                          <a class="mag-btn-link" id="ts_vn_service" href="Tools_ServiceCenter.asp#vnstat">Service Center</a>
                           <select id="ts_vn_iface" class="mag-select" style="display:none;"></select>
                         </div>
                         <div id="ts_vn_missing" class="mag-banner"></div>

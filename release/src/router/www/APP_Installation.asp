@@ -571,16 +571,24 @@ function show_apps(){
 		htmlcode += '<div style="margin-top:10px;"></div><br/><br/></td></tr>\n';
 	}
 
-	// Dufs is part of the RT-BE58U firmware, not a Download Master package.
+	// Firmware pages are not Download Master packages. Keep default app indices intact.
 	if (based_modelid == "RT-BE58U" && usb_support && re_mode != "1") {
-		var dufsUrl = "Tools_USBWebDAV.asp";
-		var dufsDescription = ('<% nvram_get("preferred_lang"); %>' == "RU")
-			? "Настройка доступа к папке на USB-накопителе по HTTPS, Syncthing и rclone."
-			: "Configure HTTPS access to a USB folder, Syncthing and rclone.";
-		htmlcode += '<tr><td align="center" class="app_table_radius_left" style="width:85px">' +
-			'<a data-app="dufs" class="app_list" style="display:inline-block;" aria-hidden="true" tabindex="-1" href="' + dufsUrl + '"></a></td>' +
-			'<td class="app_table_radius_right" style="width:350px;"><div class="app_name"><a style="text-decoration: underline;" href="' + dufsUrl + '">Dufs (WebDAV)</a></div>' +
-			'<div class="app_desc">' + dufsDescription + '</div><div style="margin-top:10px;"></div><br/><br/></td></tr>';
+		var ruApps = ui_lang == "RU";
+		var storageApps = [
+			{ id: "dufs", page: "Tools_USBWebDAV.asp", name: "Dufs (WebDAV)", icon: "0%",
+				desc: ruApps ? "Доступ по HTTPS к выделенной папке на USB-накопителе." : "Share a dedicated USB folder over HTTPS." },
+			{ id: "syncthing", page: "Tools_Syncthing.asp", name: "Syncthing", icon: "63%",
+				desc: ruApps ? "Синхронизация файлов между устройствами." : "Synchronize files between devices." },
+			{ id: "rclone", page: "Tools_Rclone.asp", name: "rclone", icon: "75%",
+				desc: ruApps ? "Копирование файлов с USB в удалённое хранилище." : "Copy files from USB to remote storage." }
+		];
+		for (var appIndex = 0; appIndex < storageApps.length; appIndex++) {
+			var app = storageApps[appIndex];
+			htmlcode += '<tr><td align="center" class="app_table_radius_left" style="width:85px">' +
+				'<a data-app="' + app.id + '" class="app_list" style="display:inline-block;background-position:0% ' + app.icon + ';" aria-hidden="true" tabindex="-1" href="' + app.page + '"></a></td>' +
+				'<td class="app_table_radius_right" style="width:350px;"><div class="app_name"><a style="text-decoration: underline;" href="' + app.page + '">' + app.name + '</a></div>' +
+				'<div class="app_desc">' + app.desc + '</div><div style="margin-top:10px;"></div><br/><br/></td></tr>';
+		}
 	}
 	// show all apps
 	for(var i = 0; i < apps_array.length; i++){

@@ -636,6 +636,10 @@ function bindEvents() {
 }
 
 function initial() {
+	if (based_modelid != 'RT-BE58U' || re_mode == '1') {
+		location.replace('/index.asp');
+		return;
+	}
 	show_menu();
 	applyI18n();
 	bindEvents();
@@ -685,6 +689,7 @@ function initial() {
                       <div class="mg-card">
                         <div class="mg-card-title">
                           <span data-en="Protection Status" data-ru="Состояние защиты">Protection Status</span>
+                          <a href="Tools_ServiceCenter.asp#threat-guard" class="mg-btn mg-btn-sm" data-en="Service Center" data-ru="Центр сервисов">Service Center</a>
                           <button type="button" id="tg_refresh_btn" class="mg-btn mg-btn-sm" data-en="Refresh" data-ru="Обновить">Refresh</button>
                         </div>
                         <div class="mg-grid">

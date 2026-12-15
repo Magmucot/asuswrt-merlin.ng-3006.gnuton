@@ -399,10 +399,26 @@ function escHtml(s) {
 		.replace(/"/g, '&quot;')
 		.replace(/'/g, '&#39;');
 }
-function safeUiHref(page) {
-	var p = String(page || '');
-	if (/^[A-Za-z0-9_.-]+\.asp$/.test(p)) return p;
-	return '';
+// A catalog entry can only open its own firmware page, never a supplied URL.
+var SERVICE_PAGES = {
+	'adguardhome': { page: 'Tools_AdGuardHome.asp' },
+	'amneziawg': { page: 'Tools_AmneziaWG.asp', usb: true },
+	'librespeed': { page: 'Tools_Speedtest.asp', section: '#librespeed' },
+	'vnstat': { page: 'Tools_TrafficStats.asp', section: '#vnstat' },
+	'syncthing': { page: 'Tools_Syncthing.asp', usb: true },
+	'rclone': { page: 'Tools_Rclone.asp', usb: true },
+	'tailscale': { page: 'Tools_Tailscale.asp', usb: true },
+	'netbird': { page: 'Tools_NetBird.asp', usb: true },
+	'usb-webdav': { page: 'Tools_USBWebDAV.asp', usb: true },
+	'threat-guard': { page: 'Tools_ThreatGuard.asp' },
+	'notify-hub': { page: 'Tools_Notifications.asp' }
+};
+var KNOWN_PKG_IDS = Object.keys(SERVICE_PAGES);
+function safeUiHref(id, page) {
+	if (KNOWN_PKG_IDS.indexOf(id) === -1) return '';
+	var target = SERVICE_PAGES[id];
+	if (target.page !== page || (target.usb && !usb_support)) return '';
+	return target.page + (target.section || '');
 }
 function safeExternalUrl(url) {
 	var u = String(url || '');
@@ -423,10 +439,6 @@ function fmtKb(kb) {
 	return fmtBytes(k * 1024);
 }
 
-var KNOWN_PKG_IDS = [
-	'adguardhome', 'amneziawg', 'librespeed', 'vnstat', 'syncthing',
-	'rclone', 'tailscale', 'netbird', 'usb-webdav', 'threat-guard', 'notify-hub'
-];
 var STATE_META = {
 	not_installed: { en: 'Not installed', ru: 'Не установлен' },
 	installed: { en: 'Installed', ru: 'Установлен' },
@@ -681,10 +693,10 @@ function renderPackages() {
 			: String(p.version || p.available_version || '-');
 		var depsText = Array.isArray(p.dependencies) && p.dependencies.length ? p.dependencies.join(', ') : tr('None', 'Нет');
 		var catLabel = CAT_LABELS[pcat] ? tr(CAT_LABELS[pcat].en, CAT_LABELS[pcat].ru) : pcat;
-		var uiHref = safeUiHref(p.ui_page);
+		var uiHref = safeUiHref(id, p.ui_page);
 		var homeHref = safeExternalUrl(p.homepage);
 
-		html += '<div class="mag-pkg-card" data-pkg="' + escHtml(id) + '">';
+		html += '<div class="mag-pkg-card" id="sc_pkg_' + escHtml(id) + '" tabindex="-1" data-pkg="' + escHtml(id) + '">';
 		html += '<div class="mag-pkg-head"><div>';
 		html += '<h4 class="mag-pkg-title">' + escHtml(name) + '</h4>';
 		html += '<div class="mag-pkg-cat">' + escHtml(catLabel) + ' · <code>' + escHtml(id) + '</code>' +
@@ -714,8 +726,8 @@ function renderPackages() {
 		if (id === 'amneziawg') {
 			html += '<div class="mag-note">' +
 				escHtml(tr(
-					'Once installed, manage tunnels under VPN → AmneziaWG. SSH diagnostic command:',
-					'После установки управление туннелями доступно в разделе VPN → AmneziaWG. Диагностика по SSH:'
+					'Manage the package here. For tunnels use the add-on’s own VPN → AmneziaWG entry if installed. SSH diagnostics:',
+					'Здесь управляют пакетом. Для туннелей используйте пункт «VPN → AmneziaWG» самого аддона после его установки. Диагностика по SSH:'
 				)) + ' <code>/jffs/addons/amneziawg/amneziawg.sh status</code></div>';
 		}
 		if (p.error) {
@@ -745,8 +757,8 @@ function renderPackages() {
 		if (canLogs) {
 			html += '<button type="button" class="mag-btn" data-log-id="' + escHtml(id) + '">' + escHtml(tr('Logs', 'Логи')) + '</button>';
 		}
-		if (uiHref && isInstalled) {
-			html += '<a class="mag-btn-link" href="' + escHtml(uiHref) + '">' + escHtml(tr('Open Settings', 'Настройки')) + '</a>';
+		if (uiHref) {
+			html += '<a class="mag-btn-link" href="' + escHtml(uiHref) + '">' + escHtml(tr('Open service page', 'Страница сервиса')) + '</a>';
 		}
 		if (isInstalled && daemon) {
 			html += '<label class="mag-toggle"><input type="checkbox" data-auto-id="' + escHtml(id) + '"' +
@@ -794,11 +806,20 @@ function fetchStatus() {
 			return;
 		}
 		scState.backoff = 0;
+		var firstLoad = !scState.statusData;
 		scState.statusData = d;
 		renderResources(d.system || d);
 		renderRamWarning(d);
 		populateUploadSelect(d.packages);
 		renderPackages();
+		// Return from a service page to its own card, without activating any action.
+		if (firstLoad) {
+			var target = location.hash.slice(1);
+			if (KNOWN_PKG_IDS.indexOf(target) !== -1) {
+				var card = document.getElementById('sc_pkg_' + target);
+				if (card) card.focus();
+			}
+		}
 		scheduleStatusPoll(scState.jobId ? 10000 : 20000);
 	}).fail(function () {
 		if (scState.destroyed) return;
@@ -1095,6 +1116,10 @@ function bindEvents() {
 }
 
 function initial() {
+	if (based_modelid != 'RT-BE58U' || re_mode == '1') {
+		location.replace('/index.asp');
+		return;
+	}
 	show_menu();
 	applyStaticI18n();
 	populateUploadSelect([]);

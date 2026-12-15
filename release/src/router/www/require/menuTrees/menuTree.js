@@ -1,6 +1,6 @@
 ﻿/* menuTree.js */
 define(function(){
-	var magmucotTools = based_modelid == "RT-BE58U";
+	var magmucotTools = based_modelid == "RT-BE58U" && re_mode != "1";
 	// Without vendor DPI, the legacy monitor is also in the earlier QoS menu.
 	var magmucotTrafficFirst = magmucotTools && !isSupport("traffic_analyzer") &&
 		!isSupport("dns_dpi") && !isSupport("ark_qoe");
@@ -182,6 +182,8 @@ define(function(){
 					{url: "Tools_USBWebDAV.asp", tabName: magmucotTools ? "Dufs (WebDAV)" : "<#Magmucot_WebDAV#>"},
 					{url: "Advanced_TencentDownloadAcceleration.asp", tabName: "__INHERIT__"},
 					{url: "fileflex.asp", tabName: "__INHERIT__"},
+					{url: "Tools_Syncthing.asp", tabName: "Syncthing"},
+					{url: "Tools_Rclone.asp", tabName: "rclone"},
 					{url: "NULL", tabName: "__INHERIT__"}
 				] 
 			},
@@ -304,6 +306,9 @@ define(function(){
 					{url: "Advanced_Instant_Guard.asp", tabName: "<#Instant_Guard_title#>"},
 					{url: "Advanced_WireguardClient_Content.asp", tabName: "__INHERIT__"},
 					{url: "Advanced_GRE_Content.asp", tabName: "GRE"},/*untranslated*/
+					{url: "Tools_Tailscale.asp", tabName: "Tailscale"},
+					{url: "Tools_NetBird.asp", tabName: "NetBird"},
+					{url: "Tools_AmneziaWG.asp", tabName: ui_lang == "RU" ? "AmneziaWG (пакет)" : "AmneziaWG (package)"},
 					{url: "NULL", tabName: "__INHERIT__"}
 				]
 			},		
@@ -560,8 +565,17 @@ define(function(){
 					retArray.push("Tools_Notifications.asp");
 					retArray.push("Tools_TrafficStats.asp");
 					retArray.push("Tools_Speedtest.asp");
-					retArray.push("Tools_USBWebDAV.asp");
 					retArray.push("Tools_ThreatGuard.asp");
+				}
+
+				// Check USB capability, not whether a drive is already mounted.
+				if(!magmucotTools || !usb_support){
+					retArray.push("Tools_USBWebDAV.asp");
+					retArray.push("Tools_Syncthing.asp");
+					retArray.push("Tools_Rclone.asp");
+					retArray.push("Tools_Tailscale.asp");
+					retArray.push("Tools_NetBird.asp");
+					retArray.push("Tools_AmneziaWG.asp");
 				}
 
 				if(!isSupport("dpi_mals")){
