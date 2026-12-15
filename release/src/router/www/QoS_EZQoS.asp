@@ -403,8 +403,25 @@
             info.group = new Array();
         }
 
+        function updateQosHwAccelWarning() {
+            var form = document.form;
+            var show = typeof hnd_support !== 'undefined' && hnd_support &&
+                form.qos_enable.value == "1" && form.rb_enable.value != "1" &&
+                /^(0|2|3|9)$/.test(form.qos_type.value);
+            document.getElementById('qos_hwaccel_warn_tr').style.display = show ? "" : "none";
+        }
+
+        function localizeQosOptions() {
+            if (document.form.preferred_lang.value !== 'RU')
+                return;
+            var labels = document.querySelectorAll('#cake_adv_tr [data-ru], #qos_hwaccel_warn_tr [data-ru]');
+            for (var i = 0; i < labels.length; i++)
+                labels[i].textContent = labels[i].getAttribute('data-ru');
+        }
+
         function initial() {
             show_menu();
+            localizeQosOptions();
 
             setTimeout(function () {
                 document.getElementById("qoe_iframe").setAttribute("src", "/pages/qoe_ui3.html");
@@ -462,18 +479,6 @@
                     document.getElementById('qos_mpu_label').style.display = "";
                     if (document.getElementById('cake_adv_tr'))
                         document.getElementById('cake_adv_tr').style.display = "";
-                }
-                if (typeof hnd_support !== 'undefined' && hnd_support && document.getElementById('qos_hwaccel_warn_tr') &&
-                    (qos_type == 0 || qos_type == 2 || qos_type == 9)) {
-                    var isRuInit = ('<% nvram_get("preferred_lang"); %>' === 'RU');
-                    document.getElementById('qos_hwaccel_warn_tr').style.display = "";
-                    document.getElementById('qos_hwaccel_warn_txt').innerHTML = isRuInit
-                        ? 'Внимание: выбранный режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner) для точного управления очередями. Проверить или изменить режим можно в <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">Локальная сеть → Управление коммутатором</a>.'
-                        : 'Notice: this QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner) for accurate queue shaping. Check status in <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">LAN → Switch Control</a>.';
-                    if (isRuInit && document.getElementById('cake_adv_summary')) {
-                        document.getElementById('cake_adv_th').textContent = 'Расширенные CAKE / SQM';
-                        document.getElementById('cake_adv_summary').textContent = 'Показать дополнительные параметры очередей';
-                    }
                 }
             } else {	//qos disabled
                 document.getElementById('settingSelection').style.display = "none";
@@ -638,8 +643,7 @@
                         if (document.getElementById('cake_adv_tr'))
                             document.getElementById('cake_adv_tr').style.display = "none";
                     }
-                    if (document.getElementById('qos_hwaccel_warn_tr'))
-                        document.getElementById('qos_hwaccel_warn_tr').style.display = "none";
+                    updateQosHwAccelWarning();
                     if (adaptiveqos_support) {
                         document.getElementById('qos_enable_hint').style.display = "none";
                         show_settings("NonAdaptive");
@@ -1212,6 +1216,7 @@
                 if (!pm_support)
                     showDropdownClientList('setClientIP', 'name>mac', 'all', 'ClientList_Block_PC', 'pull_arrow', 'all');
             } else if (value == 3) {		// GeforceNow QoS
+                document.form.qos_enable.value = "1";
                 document.getElementById('int_type').checked = false;
                 document.getElementById('trad_type').checked = false;
                 document.getElementById('bw_limit_type').checked = false;
@@ -1265,6 +1270,7 @@
                 show_settings("NonAdaptive");
                 document.getElementById('qos_apply_btn').style.display = "none";
             } else if(value == 9) {		//Cake QoS
+                document.form.qos_enable.value = "1";
                 document.getElementById('int_type').checked = false;
                 document.getElementById('trad_type').checked = false;
                 document.getElementById('bw_limit_type').checked = false;
@@ -1332,20 +1338,7 @@
             document.form.qos_type.value = value;
             if (document.getElementById('cake_adv_tr') && value != 9)
                 document.getElementById('cake_adv_tr').style.display = "none";
-            if (document.getElementById('qos_hwaccel_warn_tr')) {
-                var showWarn = (typeof hnd_support !== 'undefined' && hnd_support && document.form.qos_enable.value == "1" && (value == 0 || value == 2 || value == 9));
-                document.getElementById('qos_hwaccel_warn_tr').style.display = showWarn ? "" : "none";
-                if (showWarn) {
-                    var isRuQos = ('<% nvram_get("preferred_lang"); %>' === 'RU');
-                    document.getElementById('qos_hwaccel_warn_txt').innerHTML = isRuQos
-                        ? 'Внимание: выбранный режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner) для точного управления очередями. Проверить или изменить режим можно в <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">Локальная сеть → Управление коммутатором</a>.'
-                        : 'Notice: this QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner) for accurate queue shaping. Check status in <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;">LAN → Switch Control</a>.';
-                    if (isRuQos && document.getElementById('cake_adv_summary')) {
-                        document.getElementById('cake_adv_th').textContent = 'Расширенные CAKE / SQM';
-                        document.getElementById('cake_adv_summary').textContent = 'Показать дополнительные параметры очередей';
-                    }
-                }
-            }
+            updateQosHwAccelWarning();
 
             if (value != 2) {
                 var alert_hint = "";
@@ -1588,6 +1581,7 @@
                 document.form.rb_enable.value = 0;
                 document.form.re_rb_enable.value = 0;
             }
+            updateQosHwAccelWarning();
         }
 
         function bandwidth_setting() {
@@ -2329,57 +2323,58 @@
                                                 </tr>
                                                 <tr id="qos_hwaccel_warn_tr" style="display:none">
                                                     <td colspan="3" style="padding:8px 12px; color:var(--wm-warning, #FFCC00); border:1px solid var(--wm-warning, #FFCC00); font-size:12px;">
-                                                        <span id="qos_hwaccel_warn_txt"></span>
+                                                        <span id="qos_hwaccel_warn_txt" data-ru="Этот режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner). Проверить состояние:">This QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner). Check status:</span>
+                                                        <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;" data-ru="Локальная сеть → Управление коммутатором">LAN → Switch Control</a>.
                                                     </td>
                                                 </tr>
                                                 <tr id="cake_adv_tr" style="display:none">
-                                                    <th id="cake_adv_th">CAKE / SQM Advanced</th>
+                                                    <th id="cake_adv_th" data-ru="Расширенные настройки CAKE / SQM">CAKE / SQM Advanced</th>
                                                     <td colspan="2">
                                                         <details id="cake_adv_details">
-                                                            <summary id="cake_adv_summary" style="cursor:pointer;">Show advanced queue options</summary>
+                                                            <summary id="cake_adv_summary" data-ru="Дополнительные параметры очередей" style="cursor:pointer;">Show advanced queue options</summary>
                                                             <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
-                                                                <label>DiffServ:
+                                                                <label><span data-ru="Приоритизация (DiffServ):">DiffServ:</span>
                                                                     <select name="qos_cake_prio" class="input_option">
-                                                                        <option value="diffserv3" <% nvram_match("qos_cake_prio","diffserv3","selected"); %>>diffserv3 (default)</option>
+                                                                        <option value="diffserv3" data-ru="diffserv3 (по умолчанию)" <% nvram_match("qos_cake_prio","diffserv3","selected"); %>>diffserv3 (default)</option>
                                                                         <option value="diffserv4" <% nvram_match("qos_cake_prio","diffserv4","selected"); %>>diffserv4</option>
                                                                         <option value="diffserv8" <% nvram_match("qos_cake_prio","diffserv8","selected"); %>>diffserv8</option>
-                                                                        <option value="besteffort" <% nvram_match("qos_cake_prio","besteffort","selected"); %>>besteffort</option>
+                                                                        <option value="besteffort" data-ru="Без приоритета (besteffort)" <% nvram_match("qos_cake_prio","besteffort","selected"); %>>besteffort</option>
                                                                     </select>
                                                                 </label>
-                                                                <label>Fairness:
+                                                                <label><span data-ru="Распределение полосы:">Fairness:</span>
                                                                     <select name="qos_cake_isolate" class="input_option">
-                                                                        <option value="dual" <% nvram_match("qos_cake_isolate","dual","selected"); %>>dual-srchost / dsthost</option>
-                                                                        <option value="triple-isolate" <% nvram_match("qos_cake_isolate","triple-isolate","selected"); %>>triple-isolate</option>
-                                                                        <option value="flows" <% nvram_match("qos_cake_isolate","flows","selected"); %>>flows</option>
+                                                                        <option value="dual" data-ru="По узлам отправителя и получателя" <% nvram_match("qos_cake_isolate","dual","selected"); %>>dual-srchost / dsthost</option>
+                                                                        <option value="triple-isolate" data-ru="По узлам и потокам (triple-isolate)" <% nvram_match("qos_cake_isolate","triple-isolate","selected"); %>>triple-isolate</option>
+                                                                        <option value="flows" data-ru="По потокам" <% nvram_match("qos_cake_isolate","flows","selected"); %>>flows</option>
                                                                     </select>
                                                                 </label>
-                                                                <label>RTT:
+                                                                <label><span data-ru="Задержка туда и обратно (RTT):">RTT:</span>
                                                                     <select name="qos_cake_rtt" class="input_option">
-                                                                        <option value="lan" <% nvram_match("qos_cake_rtt","lan","selected"); %>>lan (100us)</option>
-                                                                        <option value="metro" <% nvram_match("qos_cake_rtt","metro","selected"); %>>metro (10ms)</option>
-                                                                        <option value="regional" <% nvram_match("qos_cake_rtt","regional","selected"); %>>regional (30ms)</option>
-                                                                        <option value="internet" <% nvram_match("qos_cake_rtt","internet","selected"); %>>internet (100ms)</option>
-                                                                        <option value="oceanic" <% nvram_match("qos_cake_rtt","oceanic","selected"); %>>oceanic (300ms)</option>
-                                                                        <option value="satellite" <% nvram_match("qos_cake_rtt","satellite","selected"); %>>satellite (1000ms)</option>
+                                                                        <option value="internet" data-ru="Интернет (100 мс)" <% nvram_match("qos_cake_rtt","internet","selected"); %>>internet (100ms)</option>
+                                                                        <option value="lan" data-ru="Локальная сеть (100 мкс)" <% nvram_match("qos_cake_rtt","lan","selected"); %>>lan (100us)</option>
+                                                                        <option value="metro" data-ru="Город (10 мс)" <% nvram_match("qos_cake_rtt","metro","selected"); %>>metro (10ms)</option>
+                                                                        <option value="regional" data-ru="Регион (30 мс)" <% nvram_match("qos_cake_rtt","regional","selected"); %>>regional (30ms)</option>
+                                                                        <option value="oceanic" data-ru="Межконтинентальная связь (300 мс)" <% nvram_match("qos_cake_rtt","oceanic","selected"); %>>oceanic (300ms)</option>
+                                                                        <option value="satellite" data-ru="Спутниковая связь (1000 мс)" <% nvram_match("qos_cake_rtt","satellite","selected"); %>>satellite (1000ms)</option>
                                                                     </select>
                                                                 </label>
-                                                                <label>ACK Filter:
+                                                                <label><span data-ru="Фильтр ACK:">ACK Filter:</span>
                                                                     <select name="qos_cake_ack" class="input_option">
-                                                                        <option value="none" <% nvram_match("qos_cake_ack","none","selected"); %>>Off</option>
-                                                                        <option value="ack-filter" <% nvram_match("qos_cake_ack","ack-filter","selected"); %>>ack-filter</option>
-                                                                        <option value="ack-filter-aggressive" <% nvram_match("qos_cake_ack","ack-filter-aggressive","selected"); %>>ack-filter-aggressive</option>
+                                                                        <option value="none" data-ru="Выкл." <% nvram_match("qos_cake_ack","none","selected"); %>>Off</option>
+                                                                        <option value="ack-filter" data-ru="Обычный" <% nvram_match("qos_cake_ack","ack-filter","selected"); %>>ack-filter</option>
+                                                                        <option value="ack-filter-aggressive" data-ru="Агрессивный" <% nvram_match("qos_cake_ack","ack-filter-aggressive","selected"); %>>ack-filter-aggressive</option>
                                                                     </select>
                                                                 </label>
-                                                                <label>Wash DSCP:
+                                                                <label><span data-ru="Сброс меток DSCP:">Wash DSCP:</span>
                                                                     <select name="qos_cake_wash" class="input_option">
-                                                                        <option value="1" <% nvram_match("qos_cake_wash","1","selected"); %>>On</option>
-                                                                        <option value="0" <% nvram_match("qos_cake_wash","0","selected"); %>>Off</option>
+                                                                        <option value="1" data-ru="Вкл." <% nvram_match("qos_cake_wash","1","selected"); %>>On</option>
+                                                                        <option value="0" data-ru="Выкл." <% nvram_match("qos_cake_wash","0","selected"); %>>Off</option>
                                                                     </select>
                                                                 </label>
-                                                                <label>Autorate ingress:
+                                                                <label><span data-ru="Автоподбор входящей скорости:">Autorate ingress:</span>
                                                                     <select name="qos_cake_autorate" class="input_option">
-                                                                        <option value="0" <% nvram_match("qos_cake_autorate","0","selected"); %>>Off</option>
-                                                                        <option value="1" <% nvram_match("qos_cake_autorate","1","selected"); %>>On</option>
+                                                                        <option value="0" data-ru="Выкл." <% nvram_match("qos_cake_autorate","0","selected"); %>>Off</option>
+                                                                        <option value="1" data-ru="Вкл." <% nvram_match("qos_cake_autorate","1","selected"); %>>On</option>
                                                                     </select>
                                                                 </label>
                                                             </div>

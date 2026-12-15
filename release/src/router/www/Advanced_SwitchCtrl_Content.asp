@@ -85,10 +85,12 @@ var jumbo_frame_enable_ori = '<% nvram_get("jumbo_frame_enable"); %>';
 var ctf_disable_force_ori = '<% nvram_get("ctf_disable"); %>';
 var fc_disable_force_ori = '<% nvram_get("fc_disable_force"); %>' == "1" ? "1" : "0";
 var runner_disable_force_ori = '<% nvram_get("runner_disable_force"); %>' == "1" ? "1" : "0";
+var hnd_accel_mode_ori = fc_disable_force_ori == "1" ? "2" : runner_disable_force_ori;
 var hnd_hwaccel_cpu_model = '<% sysinfo("cpu.model"); %>';
 var hnd_hwaccel_runner_state = '<% sysinfo("hwaccel.runner"); %>';
 var hnd_hwaccel_fc_state = '<% sysinfo("hwaccel.fc"); %>';
 var hnd_qos_enable = '<% nvram_get("qos_enable"); %>';
+var hnd_rb_enable = '<% nvram_get("rb_enable"); %>';
 var hnd_qos_type = '<% nvram_get("qos_type"); %>';
 var qca_sfe_ori = '<% nvram_get("qca_sfe"); %>';
 var lacp_enabled_ori = '<% nvram_get("lacp_enabled"); %>';
@@ -442,19 +444,12 @@ function initial(){
 			document.getElementById("ctf_tr").style.display = "none";
 			document.form.ctf_disable_force.disabled = true;
 			if(sw_mode == "1" || sw_mode == "5"){
-				var hnd_mode = "0";
-				if(fc_disable_force_ori == "1")
-					hnd_mode = "2";
-				else if(runner_disable_force_ori == "1")
-					hnd_mode = "1";
-				document.getElementById("hnd_accel_mode").value = hnd_mode;
+				document.getElementById("hnd_accel_mode").value = hnd_accel_mode_ori;
 				document.getElementById("hnd_accel_mode").disabled = false;
-				document.form.fc_disable_force.disabled = false;
-				document.form.runner_disable_force.disabled = false;
 				document.getElementById("hnd_accel_tr").style.display = "";
 				var accel_label = (hnd_hwaccel_cpu_model.indexOf("BCM67") != -1) ? "Archer" : "Runner";
 				var desc = accel_label + ": " + hnd_hwaccel_runner_state + " / Flow Cache: " + hnd_hwaccel_fc_state;
-				if(hnd_qos_enable == "1" && hnd_qos_type != "1" && hnd_qos_type != "8"){
+				if(hnd_qos_enable == "1" && hnd_rb_enable != "1" && /^(0|2|3|9)$/.test(hnd_qos_type)){
 					desc += "<br><span style=\"color:var(--wm-warning, #FFCC00);\"><#HND_Accel_QoS_Note#></span>";
 				}
 				document.getElementById("hndAccelDesc").innerHTML = desc;
@@ -510,14 +505,16 @@ function initial(){
 function applyRule(){
 	var setting_changed = false;
 	var hnd_accel_changed = false;
-	if(hnd_support && !document.form.fc_disable_force.disabled){
+	if(hnd_support && !document.getElementById("hnd_accel_mode").disabled){
 		var hnd_sel = document.getElementById("hnd_accel_mode").value;
-		var fc_new = (hnd_sel == "2") ? "1" : "0";
-		var runner_new = (hnd_sel == "1" || hnd_sel == "2") ? "1" : "0";
-		document.form.fc_disable_force.value = fc_new;
-		document.form.runner_disable_force.value = runner_new;
-		if(fc_new != fc_disable_force_ori || runner_new != runner_disable_force_ori)
-			hnd_accel_changed = true;
+		// Both 1/0 and 1/1 display as disabled. Preserve either pair unless the mode changes.
+		hnd_accel_changed = hnd_sel != hnd_accel_mode_ori;
+		document.form.fc_disable_force.disabled = !hnd_accel_changed;
+		document.form.runner_disable_force.disabled = !hnd_accel_changed;
+		if(hnd_accel_changed){
+			document.form.fc_disable_force.value = (hnd_sel == "2") ? "1" : "0";
+			document.form.runner_disable_force.value = (hnd_sel == "1" || hnd_sel == "2") ? "1" : "0";
+		}
 	}
 	if((jumbo_frame_enable_ori != document.form.jumbo_frame_enable.value)
 	|| (!document.form.ctf_disable_force.disabled && ctf_disable_force_ori != document.form.ctf_disable_force.value)
