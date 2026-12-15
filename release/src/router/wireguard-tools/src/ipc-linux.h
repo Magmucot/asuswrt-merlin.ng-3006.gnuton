@@ -139,11 +139,6 @@ cleanup:
 	return ret;
 }
 
-static bool put_awg_string(struct nlmsghdr *nlh, uint16_t type, const char *value)
-{
-	return mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, type, strlen(value) + 1, value);
-}
-
 static int kernel_set_device(struct wgdevice *dev)
 {
 	int ret = 0;
@@ -168,47 +163,17 @@ again:
 			mnl_attr_put(nlh, WGDEVICE_A_PRIVATE_KEY, sizeof(dev->private_key), dev->private_key);
 		if (dev->flags & WGDEVICE_HAS_LISTEN_PORT)
 			mnl_attr_put_u16(nlh, WGDEVICE_A_LISTEN_PORT, dev->listen_port);
-		if (dev->flags & WGDEVICE_HAS_JC)
-			mnl_attr_put_u16(nlh, WGDEVICE_A_JC, dev->junk_packet_count);
-		if (dev->flags & WGDEVICE_HAS_JMIN)
-			mnl_attr_put_u16(nlh, WGDEVICE_A_JMIN, dev->junk_packet_min_size);
-		if (dev->flags & WGDEVICE_HAS_JMAX)
-			mnl_attr_put_u16(nlh, WGDEVICE_A_JMAX, dev->junk_packet_max_size);
-		if (dev->flags & WGDEVICE_HAS_S1)
-			mnl_attr_put_u16(nlh, WGDEVICE_A_S1, dev->init_packet_junk_size);
-		if (dev->flags & WGDEVICE_HAS_S2)
-			mnl_attr_put_u16(nlh, WGDEVICE_A_S2, dev->response_packet_junk_size);
-		if (dev->flags & WGDEVICE_HAS_S3)
-			mnl_attr_put_u16(nlh, WGDEVICE_A_S3, dev->cookie_reply_packet_junk_size);
-		if (dev->flags & WGDEVICE_HAS_S4)
-			mnl_attr_put_u16(nlh, WGDEVICE_A_S4, dev->transport_packet_junk_size);
 		if (dev->flags & WGDEVICE_HAS_FWMARK)
 			mnl_attr_put_u32(nlh, WGDEVICE_A_FWMARK, dev->fwmark);
 		if (dev->flags & WGDEVICE_REPLACE_PEERS)
 			flags |= WGDEVICE_F_REPLACE_PEERS;
 		if (flags)
 			mnl_attr_put_u32(nlh, WGDEVICE_A_FLAGS, flags);
-		if (((dev->flags & WGDEVICE_HAS_H1) && !put_awg_string(nlh, WGDEVICE_A_H1, dev->init_packet_magic_header)) ||
-		    ((dev->flags & WGDEVICE_HAS_H2) && !put_awg_string(nlh, WGDEVICE_A_H2, dev->response_packet_magic_header)) ||
-		    ((dev->flags & WGDEVICE_HAS_H3) && !put_awg_string(nlh, WGDEVICE_A_H3, dev->underload_packet_magic_header)) ||
-		    ((dev->flags & WGDEVICE_HAS_H4) && !put_awg_string(nlh, WGDEVICE_A_H4, dev->transport_packet_magic_header)) ||
-		    ((dev->flags & WGDEVICE_HAS_I1) && !put_awg_string(nlh, WGDEVICE_A_I1, dev->i1)) ||
-		    ((dev->flags & WGDEVICE_HAS_I2) && !put_awg_string(nlh, WGDEVICE_A_I2, dev->i2)) ||
-		    ((dev->flags & WGDEVICE_HAS_I3) && !put_awg_string(nlh, WGDEVICE_A_I3, dev->i3)) ||
-		    ((dev->flags & WGDEVICE_HAS_I4) && !put_awg_string(nlh, WGDEVICE_A_I4, dev->i4)) ||
-		    ((dev->flags & WGDEVICE_HAS_I5) && !put_awg_string(nlh, WGDEVICE_A_I5, dev->i5))) {
-			ret = -EMSGSIZE;
-			goto out;
-		}
 	}
 	if (!dev->first_peer)
 		goto send;
 	peers_nest = peer_nest = allowedips_nest = allowedip_nest = NULL;
-	peers_nest = mnl_attr_nest_start_check(nlh, SOCKET_BUFFER_SIZE, WGDEVICE_A_PEERS);
-	if (!peers_nest) {
-		ret = -EMSGSIZE;
-		goto out;
-	}
+	peers_nest = mnl_attr_nest_start(nlh, WGDEVICE_A_PEERS);
 	for (peer = peer ? peer : dev->first_peer; peer; peer = peer->next_peer) {
 		uint32_t flags = 0;
 
@@ -237,11 +202,6 @@ again:
 				if (!mnl_attr_put_u16_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, peer->persistent_keepalive_interval))
 					goto toobig_peers;
 			}
-		}
-		if (peer->flags & WGPEER_HAS_AWG) {
-			if (peer->awg && !mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_AWG, 0, &peer->awg))
-				goto toobig_peers;
-			flags |= WGPEER_F_HAS_AWG;
 		}
 		if (flags) {
 			if (!mnl_attr_put_u32_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_FLAGS, flags))
@@ -411,22 +371,6 @@ static int parse_peer(const struct nlattr *attr, void *data)
 		if (!mnl_attr_validate(attr, MNL_TYPE_U64))
 			peer->tx_bytes = mnl_attr_get_u64(attr);
 		break;
-	case WGPEER_A_FLAGS:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U32)) {
-			uint32_t flags = mnl_attr_get_u32(attr);
-
-			if ((flags & WGPEER_F_HAS_AWG) && !(peer->flags & WGPEER_HAS_AWG)) {
-				peer->flags |= WGPEER_HAS_AWG;
-				peer->awg = false;
-			}
-		}
-		break;
-	case WGPEER_A_AWG:
-		if (!mnl_attr_validate(attr, MNL_TYPE_FLAG)) {
-			peer->awg = true;
-			peer->flags |= WGPEER_HAS_AWG;
-		}
-		break;
 	case WGPEER_A_ALLOWEDIPS:
 		return mnl_attr_parse_nested(attr, parse_allowedips, peer);
 	}
@@ -497,129 +441,6 @@ static int parse_device(const struct nlattr *attr, void *data)
 		break;
 	case WGDEVICE_A_PEERS:
 		return mnl_attr_parse_nested(attr, parse_peers, device);
-	case WGDEVICE_A_JC:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16)) {
-			device->junk_packet_count = mnl_attr_get_u16(attr);
-			device->flags |= WGDEVICE_HAS_JC;
-		}
-		break;
-	case WGDEVICE_A_JMIN:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16)) {
-			device->junk_packet_min_size = mnl_attr_get_u16(attr);
-			device->flags |= WGDEVICE_HAS_JMIN;
-		}
-		break;
-	case WGDEVICE_A_JMAX:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16)) {
-			device->junk_packet_max_size = mnl_attr_get_u16(attr);
-			device->flags |= WGDEVICE_HAS_JMAX;
-		}
-		break;
-	case WGDEVICE_A_S1:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16)) {
-			device->init_packet_junk_size = mnl_attr_get_u16(attr);
-			device->flags |= WGDEVICE_HAS_S1;
-		}
-		break;
-	case WGDEVICE_A_S2:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16)) {
-			device->response_packet_junk_size = mnl_attr_get_u16(attr);
-			device->flags |= WGDEVICE_HAS_S2;
-		}
-		break;
-	case WGDEVICE_A_S3:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16)) {
-			device->cookie_reply_packet_junk_size = mnl_attr_get_u16(attr);
-			device->flags |= WGDEVICE_HAS_S3;
-		}
-		break;
-	case WGDEVICE_A_S4:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16)) {
-			device->transport_packet_junk_size = mnl_attr_get_u16(attr);
-			device->flags |= WGDEVICE_HAS_S4;
-		}
-		break;
-	case WGDEVICE_A_H1:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->init_packet_magic_header);
-			device->init_packet_magic_header = strdup(mnl_attr_get_str(attr));
-			if (!device->init_packet_magic_header)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_H1;
-		}
-		break;
-	case WGDEVICE_A_H2:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->response_packet_magic_header);
-			device->response_packet_magic_header = strdup(mnl_attr_get_str(attr));
-			if (!device->response_packet_magic_header)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_H2;
-		}
-		break;
-	case WGDEVICE_A_H3:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->underload_packet_magic_header);
-			device->underload_packet_magic_header = strdup(mnl_attr_get_str(attr));
-			if (!device->underload_packet_magic_header)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_H3;
-		}
-		break;
-	case WGDEVICE_A_H4:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->transport_packet_magic_header);
-			device->transport_packet_magic_header = strdup(mnl_attr_get_str(attr));
-			if (!device->transport_packet_magic_header)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_H4;
-		}
-		break;
-	case WGDEVICE_A_I1:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->i1);
-			device->i1 = strdup(mnl_attr_get_str(attr));
-			if (!device->i1)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_I1;
-		}
-		break;
-	case WGDEVICE_A_I2:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->i2);
-			device->i2 = strdup(mnl_attr_get_str(attr));
-			if (!device->i2)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_I2;
-		}
-		break;
-	case WGDEVICE_A_I3:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->i3);
-			device->i3 = strdup(mnl_attr_get_str(attr));
-			if (!device->i3)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_I3;
-		}
-		break;
-	case WGDEVICE_A_I4:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->i4);
-			device->i4 = strdup(mnl_attr_get_str(attr));
-			if (!device->i4)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_I4;
-		}
-		break;
-	case WGDEVICE_A_I5:
-		if (!mnl_attr_validate(attr, MNL_TYPE_NUL_STRING)) {
-			free(device->i5);
-			device->i5 = strdup(mnl_attr_get_str(attr));
-			if (!device->i5)
-				return MNL_CB_ERROR;
-			device->flags |= WGDEVICE_HAS_I5;
-		}
-		break;
 	}
 
 	return MNL_CB_OK;

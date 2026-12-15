@@ -3,8 +3,6 @@
  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
  */
 
-#include "junk.h"
-#include "magic_header.h"
 #include "queueing.h"
 #include "timers.h"
 #include "device.h"
@@ -17,7 +15,6 @@
 #include <linux/uio.h>
 #include <linux/inetdevice.h>
 #include <linux/socket.h>
-#include <linux/random.h>
 #include <net/ip_tunnels.h>
 #include <net/udp.h>
 #include <net/sock.h>
@@ -25,13 +22,6 @@
 static void wg_packet_send_handshake_initiation(struct wg_peer *peer)
 {
 	struct message_handshake_initiation packet;
-	struct wg_device *wg = peer->device;
-	struct jp_spec *spec;
-	struct wg_awg_config cfg;
-	void *buffer;
-	u8 ds;
-	u16 junk_packet_count, junk_packet_size;
-	int i;
 
 	if (!wg_birthdate_has_expired(atomic64_read(&peer->last_sent_handshake),
 				      REKEY_TIMEOUT))
@@ -42,53 +32,14 @@ static void wg_packet_send_handshake_initiation(struct wg_peer *peer)
 			    peer->device->dev->name, peer->internal_id,
 			    &peer->endpoint.addr);
 
-	mutex_lock(&wg->ispecs_lock);
-	cfg = wg->awg;
-	if (cfg.advanced_security) {
-		atomic_set(&peer->jp_packet_counter, get_random_u32());
-		for (i = 0; i < ARRAY_SIZE(wg->ispecs); ++i) {
-			spec = &wg->ispecs[i];
-			if (!spec->pkt_size)
-				continue;
-			jp_spec_applymods(spec, peer);
-			wg_socket_send_buffer_to_peer(peer, spec->pkt,
-						      spec->pkt_size, 0, 0);
-			atomic_inc(&peer->jp_packet_counter);
-		}
-	}
-	mutex_unlock(&wg->ispecs_lock);
-
-	if (cfg.jc && cfg.jmax) {
-		net_dbg_ratelimited("%s: Sending dummy junk packets to %llu (%pISpfsc)\n",
-				    peer->device->dev->name, peer->internal_id,
-				    &peer->endpoint.addr);
-
-		junk_packet_count = cfg.jc;
-		buffer = kzalloc(cfg.jmax, GFP_KERNEL);
-		if (buffer) {
-			while (junk_packet_count-- > 0) {
-				junk_packet_size = (u16)get_random_u32_inclusive(
-					cfg.jmin, cfg.jmax);
-				get_random_bytes(buffer, junk_packet_size);
-				get_random_bytes(&ds, 1);
-				wg_socket_send_buffer_to_peer(peer, buffer,
-							      junk_packet_size,
-							      ds, 0);
-			}
-			kfree(buffer);
-		}
-	}
-
-	if (wg_noise_handshake_create_initiation(&packet, &peer->handshake,
-			mh_genheader(&cfg.headers[MSGIDX_HANDSHAKE_INIT]))) {
+	if (wg_noise_handshake_create_initiation(&packet, &peer->handshake)) {
 		wg_cookie_add_mac_to_packet(&packet, sizeof(packet), peer);
 		wg_timers_any_authenticated_packet_traversal(peer);
 		wg_timers_any_authenticated_packet_sent(peer);
 		atomic64_set(&peer->last_sent_handshake,
 			     ktime_get_coarse_boottime_ns());
 		wg_socket_send_buffer_to_peer(peer, &packet, sizeof(packet),
-					      HANDSHAKE_DSCP,
-					      cfg.junk_size[MSGIDX_HANDSHAKE_INIT]);
+					      HANDSHAKE_DSCP);
 		wg_timers_handshake_initiated(peer);
 	}
 }
@@ -135,15 +86,13 @@ out:
 void wg_packet_send_handshake_response(struct wg_peer *peer)
 {
 	struct message_handshake_response packet;
-	struct wg_awg_config cfg = wg_awg_snapshot(peer->device);
 
 	atomic64_set(&peer->last_sent_handshake, ktime_get_coarse_boottime_ns());
 	net_dbg_ratelimited("%s: Sending handshake response to peer %llu (%pISpfsc)\n",
 			    peer->device->dev->name, peer->internal_id,
 			    &peer->endpoint.addr);
 
-	if (wg_noise_handshake_create_response(&packet, &peer->handshake,
-			mh_genheader(&cfg.headers[MSGIDX_HANDSHAKE_RESPONSE]))) {
+	if (wg_noise_handshake_create_response(&packet, &peer->handshake)) {
 		wg_cookie_add_mac_to_packet(&packet, sizeof(packet), peer);
 		if (wg_noise_handshake_begin_session(&peer->handshake,
 						     &peer->keypairs)) {
@@ -154,8 +103,7 @@ void wg_packet_send_handshake_response(struct wg_peer *peer)
 				     ktime_get_coarse_boottime_ns());
 			wg_socket_send_buffer_to_peer(peer, &packet,
 						      sizeof(packet),
-						      HANDSHAKE_DSCP,
-						      cfg.junk_size[MSGIDX_HANDSHAKE_RESPONSE]);
+						      HANDSHAKE_DSCP);
 		}
 	}
 }
@@ -165,16 +113,13 @@ void wg_packet_send_handshake_cookie(struct wg_device *wg,
 				     __le32 sender_index)
 {
 	struct message_handshake_cookie packet;
-	struct wg_awg_config cfg = wg_awg_snapshot(wg);
 
 	net_dbg_skb_ratelimited("%s: Sending cookie response for denied handshake message for %pISpfsc\n",
 				wg->dev->name, initiating_skb);
 	wg_cookie_message_create(&packet, initiating_skb, sender_index,
-				 &wg->cookie_checker,
-				 mh_genheader(&cfg.headers[MSGIDX_HANDSHAKE_COOKIE]));
+				 &wg->cookie_checker);
 	wg_socket_send_buffer_as_reply_to_skb(wg, initiating_skb, &packet,
-					      sizeof(packet),
-					      cfg.junk_size[MSGIDX_HANDSHAKE_COOKIE]);
+					      sizeof(packet));
 }
 
 static void keep_key_fresh(struct wg_peer *peer)
@@ -215,8 +160,7 @@ static unsigned int calculate_skb_padding(struct sk_buff *skb)
 	return padded_size - last_unit;
 }
 
-static bool encrypt_packet(u32 message_type, size_t junk_size,
-			   struct sk_buff *skb, struct noise_keypair *keypair,
+static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair,
 			   simd_context_t *simd_context)
 {
 	unsigned int padding_len, plaintext_len, trailer_len;
@@ -248,7 +192,7 @@ static bool encrypt_packet(u32 message_type, size_t junk_size,
 	/* Expand head section to have room for our header and the network
 	 * stack's headers.
 	 */
-	if (unlikely(skb_cow_head(skb, DATA_PACKET_HEAD_ROOM + junk_size) < 0))
+	if (unlikely(skb_cow_head(skb, DATA_PACKET_HEAD_ROOM) < 0))
 		return false;
 
 	/* Finalize checksum calculation for the inner packet, if required. */
@@ -261,17 +205,14 @@ static bool encrypt_packet(u32 message_type, size_t junk_size,
 	 */
 	skb_set_inner_network_header(skb, 0);
 	header = (struct message_data *)skb_push(skb, sizeof(*header));
-	header->header.type = cpu_to_le32(message_type);
+	header->header.type = cpu_to_le32(MESSAGE_DATA);
 	header->key_idx = keypair->remote_index;
 	header->counter = cpu_to_le64(PACKET_CB(skb)->nonce);
 	pskb_put(skb, trailer, trailer_len);
 
-	if (junk_size)
-		get_random_bytes(skb_push(skb, junk_size), junk_size);
-
 	/* Now we can encrypt the scattergather segments */
 	sg_init_table(sg, num_frags);
-	if (skb_to_sgvec(skb, sg, sizeof(struct message_data) + junk_size,
+	if (skb_to_sgvec(skb, sg, sizeof(struct message_data),
 			 noise_encrypted_len(plaintext_len)) <= 0)
 		return false;
 	return chacha20poly1305_encrypt_sg_inplace(sg, plaintext_len, NULL, 0,
@@ -358,13 +299,9 @@ void wg_packet_encrypt_worker(struct work_struct *work)
 		enum packet_state state = PACKET_STATE_CRYPTED;
 
 		skb_list_walk_safe(first, skb, next) {
-			struct wg_awg_config cfg = wg_awg_snapshot(PACKET_PEER(first)->device);
-
-			if (likely(encrypt_packet(
-					mh_genheader(&cfg.headers[MSGIDX_TRANSPORT]),
-					cfg.junk_size[MSGIDX_TRANSPORT],
-					skb, PACKET_CB(first)->keypair,
-					&simd_context))) {
+			if (likely(encrypt_packet(skb,
+						  PACKET_CB(first)->keypair,
+						  &simd_context))) {
 				wg_reset_packet(skb, true);
 			} else {
 				state = PACKET_STATE_DEAD;

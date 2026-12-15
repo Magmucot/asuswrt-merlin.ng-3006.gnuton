@@ -153,6 +153,9 @@ extern int vpnc_set_iif_routing_rule(const int vpnc_idx, const char* br_ifname);
 #define WG_SERVER_NVRAM_PREFIX "wgs"
 #define WG_CLIENT_NVRAM_PREFIX "wgc"
 #define WG_SERVER_SUBNET6_BASE 0x0110
+#define WGC_IMPORT_ADDON     1
+#define WGC_IMPORT_PEERS     2
+#define WGC_IMPORT_TOO_LONG  3
 extern int read_wgc_config_file(const char* file_path, int wgc_unit);
 extern int is_wgc_connected(int unit);
 #endif

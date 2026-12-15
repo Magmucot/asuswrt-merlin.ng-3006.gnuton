@@ -294,174 +294,183 @@ int is_tpvpn_configured(int provider, const char* region, const char* conntype, 
 #endif
 
 #if defined(RTCONFIG_VPN_FUSION) || defined(RTCONFIG_WIREGUARD) || defined(RTCONFIG_NORDVPN)
-static char* _get_wgconf_val(char* buf)
+/* Native clients have one peer. Keep every value local until we know
+ * the complete file can be imported without dropping AWG settings. */
+static int wg_add_value(char *dst, size_t size, const char *value)
 {
-	char *p, *src, *dst;
-
-	if (!buf || !(p = strchr(buf, '=')))
-		return "";
-	p++;
-	for (src = dst = p; *src; src++)
-		if (*src != ' ' && *src != '\t' && *src != '\r' && *src != '\n')
-			*dst++ = *src;
-	*dst = '\0';
-	return p;
+	if (*dst && strlcat(dst, ",", size) >= size)
+		return -1;
+	return strlcat(dst, value, size) >= size ? -1 : 0;
 }
 
-static char* _get_wgconf_val_raw(char* buf)
+static int wg_valid_import_key(const char *value)
 {
-	char *p;
-	size_t len;
-
-	if (!buf)
-		return "";
-	p = strchr(buf, '=');
-	if (!p)
-		return "";
-	p++;
-	while (*p == ' ' || *p == '\t')
-		p++;
-	len = strlen(p);
-	while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n'))
-		p[--len] = '\0';
-	return p;
+	return strlen(value) == 44 && value[43] == '=' &&
+		strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") == 43;
 }
 
-static int _wgconf_key_match(const char *line, const char *key)
+static int wg_addon_key(const char *key)
 {
-	const char *p = line;
-	size_t len;
+	static const char *const keys[] = {
+		"Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4",
+		"H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5",
+		"HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime",
+		"RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout",
+		"MaxHandshakeAttempts", "RandomTrailers", "DisableCookies", NULL
+	};
+	int i;
 
-	if (!line || !key)
-		return 0;
-	while (*p == ' ' || *p == '\t')
-		p++;
-	len = strlen(key);
-	if (strncasecmp(p, key, len) != 0)
-		return 0;
-	return (p[len] == '=' || p[len] == ' ' || p[len] == '\t');
+	for (i = 0; keys[i]; i++)
+		if (!strcasecmp(key, keys[i]))
+			return 1;
+	return 0;
 }
 
 int read_wgc_config_file(const char* file_path, int wgc_unit)
 {
-	char wgc_prefix[8] = {0};
+	char prefix[8], buf[4160];
+	char addr[64] = "", dns[128] = "", aips[4096] = "";
+	char priv[64] = "", pub[64] = "", psk[64] = "", ep[64] = "";
+	char port[6] = "", alive[6] = "", mtu[5] = "";
+	char *key, *val, *p, *q;
+	int section = 0, peer = 0, ret = -1;
 	FILE *fp;
-	char buf[2048] = {0};
-	char allowedips[4096] = {0};
-	char dns[128] = {0};
-	char addresses[64] = {0};
 
-	if (!file_path || file_path[0] == '\0')
+	if (!file_path || wgc_unit < 1 || wgc_unit > WG_CLIENT_MAX)
+		return -1;
+	fp = fopen(file_path, "r");
+	if (!fp)
 		return -1;
 
-	snprintf(wgc_prefix, sizeof(wgc_prefix), "%s%d_", WG_CLIENT_NVRAM_PREFIX, wgc_unit);
+	while (fgets(buf, sizeof(buf), fp)) {
+		if (!strchr(buf, '\n') && !feof(fp)) {
+			ret = WGC_IMPORT_TOO_LONG;
+			goto out;
+		}
+		buf[strcspn(buf, "#\r\n")] = '\0';
+		key = buf;
+		if (!strncmp(key, "\xef\xbb\xbf", 3))
+			key += 3;
+		key += strspn(key, " \t");
+		p = key + strlen(key);
+		while (p > key && (p[-1] == ' ' || p[-1] == '\t'))
+			*--p = '\0';
+		if (!*key)
+			continue;
+		if (!strcasecmp(key, "[Interface]")) {
+			if (section)
+				goto out;
+			section = 1;
+			continue;
+		}
+		if (!strcasecmp(key, "[Peer]")) {
+			if (peer++) {
+				ret = WGC_IMPORT_PEERS;
+				goto out;
+			}
+			if (section != 1)
+				goto out;
+			section = 2;
+			continue;
+		}
+		val = strchr(key, '=');
+		if (!val)
+			goto out;
+		p = val;
+		*val++ = '\0';
+		while (p > key && (p[-1] == ' ' || p[-1] == '\t'))
+			*--p = '\0';
+		if (wg_addon_key(key) ||
+		    (!strcasecmp(key, "PersistentKeepalive") && strchr(val, '-'))) {
+			ret = WGC_IMPORT_ADDON;
+			goto out;
+		}
+		for (p = q = val; *p; p++)
+			if (*p != ' ' && *p != '\t')
+				*q++ = *p;
+		*q = '\0';
+		if (!*val)
+			continue;
 
-	fp = fopen(file_path, "r");
-	if (fp)
-	{
-		nvram_pf_restore_default("wgc_", wgc_prefix);
-		while (fgets(buf, sizeof(buf), fp))
-		{
-			buf[strcspn(buf, "#\r\n")] = '\0';
-			if (buf[0] == '[' || !strchr(buf, '='))
-				continue;
-			else if (!strncmp(buf, "PrivateKey", 10))
-				nvram_pf_set(wgc_prefix, "priv", _get_wgconf_val(buf));
-			else if (!strncmp(buf, "Address", 7))
-			{
-				if (*addresses)
-					 strlcat(addresses, ",", sizeof(addresses));
-				strlcat(addresses, _get_wgconf_val(buf), sizeof(addresses));
+		if (section == 1) {
+			if (!strcasecmp(key, "PrivateKey")) {
+				if (strlcpy(priv, val, sizeof(priv)) >= sizeof(priv))
+					goto too_long;
+			} else if (!strcasecmp(key, "Address")) {
+				if (wg_add_value(addr, sizeof(addr), val))
+					goto too_long;
+			} else if (!strcasecmp(key, "DNS")) {
+				if (wg_add_value(dns, sizeof(dns), val))
+					goto too_long;
+			} else if (!strcasecmp(key, "MTU")) {
+				if (strlcpy(mtu, val, sizeof(mtu)) >= sizeof(mtu))
+					goto too_long;
 			}
-			else if (!strncmp(buf, "DNS", 3))
-			{
-				if (*dns)
-					strlcat(dns, ",", sizeof(dns));
-				strlcat(dns, _get_wgconf_val(buf), sizeof(dns));
-			}
-			else if (!strncmp(buf, "PublicKey", 9))
-				nvram_pf_set(wgc_prefix, "ppub", _get_wgconf_val(buf));
-			else if (!strncmp(buf, "PresharedKey", 12))
-				nvram_pf_set(wgc_prefix, "psk", _get_wgconf_val(buf));
-			else if (!strncmp(buf, "AllowedIPs", 10))
-			{
-				if (*allowedips)
-					strlcat(allowedips, ",", sizeof(allowedips));
-				strlcat(allowedips, _get_wgconf_val(buf), sizeof(allowedips));
-			}
-			else if (!strncmp(buf, "Endpoint", 8))
-			{
-				char *ep, *p;
-				ep = _get_wgconf_val(buf);
-				p = strrchr(ep, ':');
-				if (p) {
-					*p = '\0';
-					if (ep[0] == '[' && *(p-1) == ']') {
-						ep += 1;
-						*(p-1) = '\0';
-					}
-					nvram_pf_set(wgc_prefix, "ep_addr", ep);
-					nvram_pf_set(wgc_prefix, "ep_port", p+1);
+		} else if (section == 2) {
+			if (!strcasecmp(key, "PublicKey")) {
+				if (strlcpy(pub, val, sizeof(pub)) >= sizeof(pub))
+					goto too_long;
+			} else if (!strcasecmp(key, "PresharedKey")) {
+				if (strlcpy(psk, val, sizeof(psk)) >= sizeof(psk))
+					goto too_long;
+			} else if (!strcasecmp(key, "AllowedIPs")) {
+				if (wg_add_value(aips, sizeof(aips), val))
+					goto too_long;
+			} else if (!strcasecmp(key, "PersistentKeepalive")) {
+				if (!strcasecmp(val, "off"))
+					val = "0";
+				if (strlcpy(alive, val, sizeof(alive)) >= sizeof(alive))
+					goto too_long;
+			} else if (!strcasecmp(key, "Endpoint")) {
+				p = strrchr(val, ':');
+				if (!p || p == val || !p[1])
+					goto out;
+				*p = '\0';
+				if (*val == '[') {
+					if (p[-1] != ']')
+						goto out;
+					val++;
+					p[-1] = '\0';
 				}
-				else {
-					logmessage_normal("WG", "Unrecognized: [%s]", buf);
-				}
-			}
-			else if (!strncmp(buf, "PersistentKeepalive", 19))
-				nvram_pf_set(wgc_prefix, "alive", _get_wgconf_val(buf));
-			else if (!strncmp(buf, "MTU", 3))
-				nvram_pf_set(wgc_prefix, "mtu", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "Jc"))
-				nvram_pf_set(wgc_prefix, "jc", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "Jmin"))
-				nvram_pf_set(wgc_prefix, "jmin", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "Jmax"))
-				nvram_pf_set(wgc_prefix, "jmax", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "S1"))
-				nvram_pf_set(wgc_prefix, "s1", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "S2"))
-				nvram_pf_set(wgc_prefix, "s2", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "S3"))
-				nvram_pf_set(wgc_prefix, "s3", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "S4"))
-				nvram_pf_set(wgc_prefix, "s4", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "H1"))
-				nvram_pf_set(wgc_prefix, "h1", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "H2"))
-				nvram_pf_set(wgc_prefix, "h2", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "H3"))
-				nvram_pf_set(wgc_prefix, "h3", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "H4"))
-				nvram_pf_set(wgc_prefix, "h4", _get_wgconf_val(buf));
-			else if (_wgconf_key_match(buf, "I1"))
-				nvram_pf_set(wgc_prefix, "i1", _get_wgconf_val_raw(buf));
-			else if (_wgconf_key_match(buf, "I2"))
-				nvram_pf_set(wgc_prefix, "i2", _get_wgconf_val_raw(buf));
-			else if (_wgconf_key_match(buf, "I3"))
-				nvram_pf_set(wgc_prefix, "i3", _get_wgconf_val_raw(buf));
-			else if (_wgconf_key_match(buf, "I4"))
-				nvram_pf_set(wgc_prefix, "i4", _get_wgconf_val_raw(buf));
-			else if (_wgconf_key_match(buf, "I5"))
-				nvram_pf_set(wgc_prefix, "i5", _get_wgconf_val_raw(buf));
-			else
-			{
-				cprintf("[WG] Unsupport: [%s]\n", buf);
-				logmessage_normal("WG", "Unsupport: [%s]", buf);
+				if (strlcpy(ep, val, sizeof(ep)) >= sizeof(ep) ||
+				    strlcpy(port, p + 1, sizeof(port)) >= sizeof(port))
+					goto too_long;
+				if (strspn(port, "0123456789") != strlen(port) ||
+				    atoi(port) < 1 || atoi(port) > 65535)
+					goto out;
 			}
 		}
-		fclose(fp);
-
-		if (*allowedips)
-			nvram_pf_set(wgc_prefix, "aips", allowedips);
-		if (*dns)
-			nvram_pf_set(wgc_prefix, "dns", dns);
-		if (*addresses)
-			nvram_pf_set(wgc_prefix, "addr", addresses);
 	}
-	else
-		return -1;
+	if (ferror(fp) || !wg_valid_import_key(priv) || !wg_valid_import_key(pub) ||
+	    (*psk && !wg_valid_import_key(psk)) || !*addr || !*aips || !*ep)
+		goto out;
+	if (strspn(mtu, "0123456789") != strlen(mtu) ||
+	    strspn(alive, "0123456789") != strlen(alive) || atoi(alive) > 65535)
+		goto out;
 
-	return 0;
+	snprintf(prefix, sizeof(prefix), "%s%d_", WG_CLIENT_NVRAM_PREFIX, wgc_unit);
+	nvram_pf_restore_default("wgc_", prefix);
+	nvram_pf_set(prefix, "priv", priv);
+	nvram_pf_set(prefix, "ppub", pub);
+	nvram_pf_set(prefix, "addr", addr);
+	nvram_pf_set(prefix, "aips", aips);
+	nvram_pf_set(prefix, "ep_addr", ep);
+	nvram_pf_set(prefix, "ep_port", port);
+	if (*psk)
+		nvram_pf_set(prefix, "psk", psk);
+	if (*dns)
+		nvram_pf_set(prefix, "dns", dns);
+	if (*mtu)
+		nvram_pf_set(prefix, "mtu", mtu);
+	if (*alive)
+		nvram_pf_set(prefix, "alive", alive);
+	ret = 0;
+	goto out;
+too_long:
+	ret = WGC_IMPORT_TOO_LONG;
+out:
+	fclose(fp);
+	return ret;
 }
 
 #define WG_DIR_CONF    "/etc/wg"

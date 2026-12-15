@@ -6,12 +6,10 @@
 #ifndef _WG_DEVICE_H
 #define _WG_DEVICE_H
 
-#include "junk.h"
 #include "noise.h"
 #include "allowedips.h"
 #include "peerlookup.h"
 #include "cookie.h"
-#include "magic_header.h"
 
 #include <linux/types.h>
 #include <linux/netdevice.h>
@@ -19,7 +17,6 @@
 #include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/ptr_ring.h>
-#include <linux/seqlock.h>
 
 struct wg_device;
 
@@ -40,15 +37,6 @@ struct prev_queue {
 	atomic_t count;
 };
 
-struct wg_awg_config {
-	struct magic_header headers[4];
-	u16 junk_size[4];
-	u16 jc;
-	u16 jmin;
-	u16 jmax;
-	bool advanced_security;
-};
-
 struct wg_device {
 	struct net_device *dev;
 	struct crypt_queue encrypt_queue, decrypt_queue, handshake_queue;
@@ -66,30 +54,9 @@ struct wg_device {
 	unsigned int num_peers, device_update_gen;
 	u32 fwmark;
 	u16 incoming_port;
-
-	struct jp_spec ispecs[5];
-	struct mutex ispecs_lock;
-	seqlock_t awg_lock;
-	struct wg_awg_config awg;
 };
 
 int wg_device_init(void);
 void wg_device_uninit(void);
-int wg_device_validate_awg(struct wg_device *wg, const struct wg_awg_config *cfg);
-
-/* Packet processing can run in softirq context. Only copy scalar fields
- * here. The dynamically allocated I1-I5 templates use ispecs_lock.
- */
-static inline struct wg_awg_config wg_awg_snapshot(struct wg_device *wg)
-{
-	struct wg_awg_config cfg;
-	unsigned int seq;
-
-	do {
-		seq = read_seqbegin(&wg->awg_lock);
-		cfg = wg->awg;
-	} while (read_seqretry(&wg->awg_lock, seq));
-	return cfg;
-}
 
 #endif /* _WG_DEVICE_H */

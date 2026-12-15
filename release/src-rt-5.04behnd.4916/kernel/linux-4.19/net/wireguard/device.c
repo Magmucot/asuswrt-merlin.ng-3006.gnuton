@@ -3,7 +3,6 @@
  * Copyright (C) 2015-2019 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
  */
 
-#include "junk.h"
 #include "queueing.h"
 #include "socket.h"
 #include "timers.h"
@@ -235,7 +234,6 @@ static const struct net_device_ops netdev_ops = {
 static void wg_destruct(struct net_device *dev)
 {
 	struct wg_device *wg = netdev_priv(dev);
-	int i;
 
 	rtnl_lock();
 	list_del(&wg->device_list);
@@ -254,8 +252,6 @@ static void wg_destruct(struct net_device *dev)
 	wg_packet_queue_free(&wg->encrypt_queue, false);
 	rcu_barrier(); /* Wait for all the peers to be actually freed. */
 	wg_ratelimiter_uninit();
-	for (i = 0; i < ARRAY_SIZE(wg->ispecs); ++i)
-		jp_spec_free(&wg->ispecs[i]);
 	memzero_explicit(&wg->static_identity, sizeof(wg->static_identity));
 	free_percpu(dev->tstats);
 	kvfree(wg->index_hashtable);
@@ -306,23 +302,6 @@ static void wg_setup(struct net_device *dev)
 
 	memset(wg, 0, sizeof(*wg));
 	wg->dev = dev;
-
-	wg->awg.headers[MSGIDX_HANDSHAKE_INIT] = (struct magic_header) {
-		.start = MESSAGE_HANDSHAKE_INITIATION,
-		.end = MESSAGE_HANDSHAKE_INITIATION
-	};
-	wg->awg.headers[MSGIDX_HANDSHAKE_RESPONSE] = (struct magic_header) {
-		.start = MESSAGE_HANDSHAKE_RESPONSE,
-		.end = MESSAGE_HANDSHAKE_RESPONSE
-	};
-	wg->awg.headers[MSGIDX_HANDSHAKE_COOKIE] = (struct magic_header) {
-		.start = MESSAGE_HANDSHAKE_COOKIE,
-		.end = MESSAGE_HANDSHAKE_COOKIE
-	};
-	wg->awg.headers[MSGIDX_TRANSPORT] = (struct magic_header) {
-		.start = MESSAGE_DATA,
-		.end = MESSAGE_DATA
-	};
 }
 
 static int wg_newlink(struct net *src_net, struct net_device *dev,
@@ -336,8 +315,6 @@ static int wg_newlink(struct net *src_net, struct net_device *dev,
 	init_rwsem(&wg->static_identity.lock);
 	mutex_init(&wg->socket_update_lock);
 	mutex_init(&wg->device_update_lock);
-	mutex_init(&wg->ispecs_lock);
-	seqlock_init(&wg->awg_lock);
 	wg_allowedips_init(&wg->peer_allowedips);
 	wg_cookie_checker_init(&wg->cookie_checker, wg);
 	INIT_LIST_HEAD(&wg->peer_list);
@@ -495,54 +472,4 @@ void wg_device_uninit(void)
 	unregister_pm_notifier(&pm_notifier);
 #endif
 	rcu_barrier();
-}
-
-int wg_device_validate_awg(struct wg_device *wg, const struct wg_awg_config *cfg)
-{
-	int i, j;
-
-	if (cfg->jmax >= MESSAGE_MAX_SIZE) {
-		net_dbg_ratelimited("%s: JunkPacketMaxSize: %u; should be smaller than %u\n",
-				    wg->dev->name, cfg->jmax, MESSAGE_MAX_SIZE);
-		return -EINVAL;
-	}
-
-	if (cfg->jmax && cfg->jmax < cfg->jmin) {
-		net_dbg_ratelimited("%s: JunkPacketMaxSize: %u; should be greater than JunkPacketMinSize: %u\n",
-				    wg->dev->name, cfg->jmax, cfg->jmin);
-		return -EINVAL;
-	}
-
-	if ((size_t)cfg->junk_size[MSGIDX_HANDSHAKE_INIT] + MESSAGE_INITIATION_SIZE > MESSAGE_MAX_SIZE) {
-		net_dbg_ratelimited("%s: S1 is too large\n", wg->dev->name);
-		return -EINVAL;
-	}
-
-	if ((size_t)cfg->junk_size[MSGIDX_HANDSHAKE_RESPONSE] + MESSAGE_RESPONSE_SIZE > MESSAGE_MAX_SIZE) {
-		net_dbg_ratelimited("%s: S2 is too large\n", wg->dev->name);
-		return -EINVAL;
-	}
-
-	if ((size_t)cfg->junk_size[MSGIDX_HANDSHAKE_COOKIE] + MESSAGE_COOKIE_REPLY_SIZE > MESSAGE_MAX_SIZE) {
-		net_dbg_ratelimited("%s: S3 is too large\n", wg->dev->name);
-		return -EINVAL;
-	}
-
-	if ((size_t)cfg->junk_size[MSGIDX_TRANSPORT] + MESSAGE_TRANSPORT_SIZE > MESSAGE_MAX_SIZE) {
-		net_dbg_ratelimited("%s: S4 is too large\n", wg->dev->name);
-		return -EINVAL;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(cfg->headers); ++i) {
-		for (j = i + 1; j < ARRAY_SIZE(cfg->headers); ++j) {
-			if (!(cfg->headers[j].end < cfg->headers[i].start ||
-			      cfg->headers[i].end < cfg->headers[j].start)) {
-				net_dbg_ratelimited("%s: H%d and H%d ranges must not overlap\n",
-						    wg->dev->name, i + 1, j + 1);
-				return -EINVAL;
-			}
-		}
-	}
-
-	return 0;
 }

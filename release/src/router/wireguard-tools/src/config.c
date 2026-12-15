@@ -22,12 +22,6 @@
 
 #define COMMENT_CHAR '#'
 
-/* Keys whose values must preserve internal whitespace */
-static const char *awg_special_handshake_keys[] = {
-	"I1", "I2", "I3", "I4", "I5",
-	NULL
-};
-
 static const char *get_value(const char *line, const char *key)
 {
 	size_t linelen = strlen(line);
@@ -416,74 +410,6 @@ err:
 	return false;
 }
 
-static inline bool parse_uint16(uint16_t *device_value, const char *name, const char *value)
-{
-	char *end;
-	unsigned long ret;
-
-	if (!strlen(value)) {
-		fprintf(stderr, "Unable to parse empty string\n");
-		return false;
-	}
-	if (!char_is_digit(value[0])) {
-		fprintf(stderr, "Unable to parse %s: `%s'\n", name, value);
-		return false;
-	}
-	errno = 0;
-	ret = strtoul(value, &end, 10);
-	if (errno || *end || ret > UINT16_MAX) {
-		fprintf(stderr, "Unable to parse %s: `%s'\n", name, value);
-		return false;
-	}
-	*device_value = (uint16_t)ret;
-	return true;
-}
-
-static inline bool parse_bool(bool *device_value, const char *name, const char *value)
-{
-	char *end;
-	unsigned long ret;
-
-	if (!strlen(value)) {
-		fprintf(stderr, "Unable to parse empty string\n");
-		return false;
-	}
-	if (!strcasecmp(value, "off")) {
-		*device_value = false;
-		return true;
-	}
-	if (!strcasecmp(value, "on")) {
-		*device_value = true;
-		return true;
-	}
-	if (!char_is_digit(value[0])) {
-		fprintf(stderr, "Boolean value is neither on/off nor 0/1: `%s'\n", value);
-		return false;
-	}
-	errno = 0;
-	ret = strtoul(value, &end, 10);
-	if (errno || *end || ret > 1) {
-		fprintf(stderr, "Unable to parse %s: `%s'\n", name, value);
-		return false;
-	}
-	*device_value = ret != 0;
-	return true;
-}
-
-static bool parse_awg_string(char **field, const char *value, uint32_t *flags, uint32_t flag)
-{
-	char *copy = strdup(value);
-
-	if (!copy) {
-		perror("strdup");
-		return false;
-	}
-	free(*field);
-	*field = copy;
-	*flags |= flag;
-	return true;
-}
-
 static bool process_line(struct config_ctx *ctx, const char *line)
 {
 	const char *value;
@@ -524,52 +450,6 @@ static bool process_line(struct config_ctx *ctx, const char *line)
 			ret = parse_key(ctx->device->private_key, value);
 			if (ret)
 				ctx->device->flags |= WGDEVICE_HAS_PRIVATE_KEY;
-		} else if (key_match("Jc")) {
-			ret = parse_uint16(&ctx->device->junk_packet_count, "Jc", value);
-			if (ret)
-				ctx->device->flags |= WGDEVICE_HAS_JC;
-		} else if (key_match("Jmin")) {
-			ret = parse_uint16(&ctx->device->junk_packet_min_size, "Jmin", value);
-			if (ret)
-				ctx->device->flags |= WGDEVICE_HAS_JMIN;
-		} else if (key_match("Jmax")) {
-			ret = parse_uint16(&ctx->device->junk_packet_max_size, "Jmax", value);
-			if (ret)
-				ctx->device->flags |= WGDEVICE_HAS_JMAX;
-		} else if (key_match("S1")) {
-			ret = parse_uint16(&ctx->device->init_packet_junk_size, "S1", value);
-			if (ret)
-				ctx->device->flags |= WGDEVICE_HAS_S1;
-		} else if (key_match("S2")) {
-			ret = parse_uint16(&ctx->device->response_packet_junk_size, "S2", value);
-			if (ret)
-				ctx->device->flags |= WGDEVICE_HAS_S2;
-		} else if (key_match("S3")) {
-			ret = parse_uint16(&ctx->device->cookie_reply_packet_junk_size, "S3", value);
-			if (ret)
-				ctx->device->flags |= WGDEVICE_HAS_S3;
-		} else if (key_match("S4")) {
-			ret = parse_uint16(&ctx->device->transport_packet_junk_size, "S4", value);
-			if (ret)
-				ctx->device->flags |= WGDEVICE_HAS_S4;
-		} else if (key_match("H1")) {
-			ret = parse_awg_string(&ctx->device->init_packet_magic_header, value, &ctx->device->flags, WGDEVICE_HAS_H1);
-		} else if (key_match("H2")) {
-			ret = parse_awg_string(&ctx->device->response_packet_magic_header, value, &ctx->device->flags, WGDEVICE_HAS_H2);
-		} else if (key_match("H3")) {
-			ret = parse_awg_string(&ctx->device->underload_packet_magic_header, value, &ctx->device->flags, WGDEVICE_HAS_H3);
-		} else if (key_match("H4")) {
-			ret = parse_awg_string(&ctx->device->transport_packet_magic_header, value, &ctx->device->flags, WGDEVICE_HAS_H4);
-		} else if (key_match("I1")) {
-			ret = parse_awg_string(&ctx->device->i1, value, &ctx->device->flags, WGDEVICE_HAS_I1);
-		} else if (key_match("I2")) {
-			ret = parse_awg_string(&ctx->device->i2, value, &ctx->device->flags, WGDEVICE_HAS_I2);
-		} else if (key_match("I3")) {
-			ret = parse_awg_string(&ctx->device->i3, value, &ctx->device->flags, WGDEVICE_HAS_I3);
-		} else if (key_match("I4")) {
-			ret = parse_awg_string(&ctx->device->i4, value, &ctx->device->flags, WGDEVICE_HAS_I4);
-		} else if (key_match("I5")) {
-			ret = parse_awg_string(&ctx->device->i5, value, &ctx->device->flags, WGDEVICE_HAS_I5);
 		} else
 			goto error;
 	} else if (ctx->is_peer_section) {
@@ -587,10 +467,6 @@ static bool process_line(struct config_ctx *ctx, const char *line)
 			ret = parse_key(ctx->last_peer->preshared_key, value);
 			if (ret)
 				ctx->last_peer->flags |= WGPEER_HAS_PRESHARED_KEY;
-		} else if (key_match("AdvancedSecurity")) {
-			ret = parse_bool(&ctx->last_peer->awg, "AdvancedSecurity", value);
-			if (ret)
-				ctx->last_peer->flags |= WGPEER_HAS_AWG;
 		} else
 			goto error;
 	} else
@@ -607,8 +483,7 @@ error:
 bool config_read_line(struct config_ctx *ctx, const char *input)
 {
 	size_t len, cleaned_len = 0;
-	char *line;
-	const char *comment;
+	char *line, *comment;
 	bool ret = true;
 
 	/* This is what strchrnul is for, but that isn't portable. */
@@ -625,31 +500,9 @@ bool config_read_line(struct config_ctx *ctx, const char *input)
 		goto out;
 	}
 
-	bool is_awg_special_handshake_key = false;
-	const char *trimmed = input;
-	size_t trimmed_len = len;
-
-	while (trimmed_len && char_is_space(*trimmed)) {
-		++trimmed;
-		--trimmed_len;
-	}
-	if (trimmed_len >= 3) {
-		for (size_t i = 0; awg_special_handshake_keys[i] != NULL; ++i) {
-			if (!strncasecmp(trimmed, awg_special_handshake_keys[i], 2) &&
-			    (trimmed[2] == '=' || char_is_space(trimmed[2]))) {
-				is_awg_special_handshake_key = true;
-				break;
-			}
-		}
-	}
-
-	if (is_awg_special_handshake_key) {
-		cleaned_len = clean_special_handshake_line(trimmed, trimmed_len, line);
-	} else {
-		for (size_t i = 0; i < len; ++i) {
-			if (!char_is_space(input[i]))
-				line[cleaned_len++] = input[i];
-		}
+	for (size_t i = 0; i < len; ++i) {
+		if (!char_is_space(input[i]))
+			line[cleaned_len++] = input[i];
 	}
 	if (!cleaned_len)
 		goto out;
@@ -659,38 +512,6 @@ out:
 	if (!ret)
 		free_wgdevice(ctx->device);
 	return ret;
-}
-
-size_t clean_special_handshake_line(const char *input, size_t len, char *line)
-{
-	size_t cleaned_len = 0, value_end = 0;
-	bool found_equals = false, found_value_start = false;
-
-	for (size_t i = len; i > 0; --i) {
-		if (!char_is_space(input[i - 1])) {
-			value_end = i;
-			break;
-		}
-	}
-
-	for (size_t i = 0; i < value_end; ++i) {
-		if (!found_equals) {
-			if (input[i] == '=') {
-				line[cleaned_len++] = input[i];
-				found_equals = true;
-			} else if (!char_is_space(input[i])) {
-				line[cleaned_len++] = input[i];
-			}
-		} else if (!found_value_start) {
-			if (!char_is_space(input[i])) {
-				line[cleaned_len++] = input[i];
-				found_value_start = true;
-			}
-		} else {
-			line[cleaned_len++] = input[i];
-		}
-	}
-	return cleaned_len;
 }
 
 bool config_read_init(struct config_ctx *ctx, bool append)
@@ -767,93 +588,6 @@ struct wgdevice *config_read_cmd(const char *argv[], int argc)
 			device->flags |= WGDEVICE_HAS_PRIVATE_KEY;
 			argv += 2;
 			argc -= 2;
-		} else if (!strcmp(argv[0], "jc") && argc >= 2 && !peer) {
-			if (!parse_uint16(&device->junk_packet_count, "jc", argv[1]))
-				goto error;
-			device->flags |= WGDEVICE_HAS_JC;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "jmin") && argc >= 2 && !peer) {
-			if (!parse_uint16(&device->junk_packet_min_size, "jmin", argv[1]))
-				goto error;
-			device->flags |= WGDEVICE_HAS_JMIN;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "jmax") && argc >= 2 && !peer) {
-			if (!parse_uint16(&device->junk_packet_max_size, "jmax", argv[1]))
-				goto error;
-			device->flags |= WGDEVICE_HAS_JMAX;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "s1") && argc >= 2 && !peer) {
-			if (!parse_uint16(&device->init_packet_junk_size, "s1", argv[1]))
-				goto error;
-			device->flags |= WGDEVICE_HAS_S1;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "s2") && argc >= 2 && !peer) {
-			if (!parse_uint16(&device->response_packet_junk_size, "s2", argv[1]))
-				goto error;
-			device->flags |= WGDEVICE_HAS_S2;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "s3") && argc >= 2 && !peer) {
-			if (!parse_uint16(&device->cookie_reply_packet_junk_size, "s3", argv[1]))
-				goto error;
-			device->flags |= WGDEVICE_HAS_S3;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "s4") && argc >= 2 && !peer) {
-			if (!parse_uint16(&device->transport_packet_junk_size, "s4", argv[1]))
-				goto error;
-			device->flags |= WGDEVICE_HAS_S4;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "h1") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->init_packet_magic_header, argv[1], &device->flags, WGDEVICE_HAS_H1))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "h2") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->response_packet_magic_header, argv[1], &device->flags, WGDEVICE_HAS_H2))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "h3") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->underload_packet_magic_header, argv[1], &device->flags, WGDEVICE_HAS_H3))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "h4") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->transport_packet_magic_header, argv[1], &device->flags, WGDEVICE_HAS_H4))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "i1") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->i1, argv[1], &device->flags, WGDEVICE_HAS_I1))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "i2") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->i2, argv[1], &device->flags, WGDEVICE_HAS_I2))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "i3") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->i3, argv[1], &device->flags, WGDEVICE_HAS_I3))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "i4") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->i4, argv[1], &device->flags, WGDEVICE_HAS_I4))
-				goto error;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "i5") && argc >= 2 && !peer) {
-			if (!parse_awg_string(&device->i5, argv[1], &device->flags, WGDEVICE_HAS_I5))
-				goto error;
-			argv += 2;
-			argc -= 2;
 		} else if (!strcmp(argv[0], "peer") && argc >= 2) {
 			struct wgpeer *new_peer = calloc(1, sizeof(*new_peer));
 
@@ -902,12 +636,6 @@ struct wgdevice *config_read_cmd(const char *argv[], int argc)
 			if (!parse_keyfile(peer->preshared_key, argv[1]))
 				goto error;
 			peer->flags |= WGPEER_HAS_PRESHARED_KEY;
-			argv += 2;
-			argc -= 2;
-		} else if (!strcmp(argv[0], "advanced-security") && argc >= 2 && peer) {
-			if (!parse_bool(&peer->awg, "AdvancedSecurity", argv[1]))
-				goto error;
-			peer->flags |= WGPEER_HAS_AWG;
 			argv += 2;
 			argc -= 2;
 		} else {

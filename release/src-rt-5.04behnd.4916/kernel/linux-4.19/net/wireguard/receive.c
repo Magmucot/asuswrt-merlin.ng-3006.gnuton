@@ -10,7 +10,6 @@
 #include "messages.h"
 #include "cookie.h"
 #include "socket.h"
-#include "magic_header.h"
 
 #include <linux/simd.h>
 #include <linux/ip.h>
@@ -32,45 +31,30 @@ static void update_rx_stats(struct wg_peer *peer, size_t len)
 	put_cpu_ptr(tstats);
 }
 
-/* Classify only once. The handshake worker can run after a netlink
- * update and MAC validation needs the original wire header unchanged.
- */
-static int prepare_awg_message(struct sk_buff *skb, struct wg_device *wg)
+#define SKB_TYPE_LE32(skb) (((struct message_header *)(skb)->data)->type)
+
+static size_t validate_header_len(struct sk_buff *skb)
 {
-	static const u16 sizes[] = {
-		MESSAGE_INITIATION_SIZE, MESSAGE_RESPONSE_SIZE,
-		MESSAGE_COOKIE_REPLY_SIZE, MESSAGE_TRANSPORT_SIZE
-	};
-	struct wg_awg_config cfg = wg_awg_snapshot(wg);
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(sizes); ++i) {
-		unsigned int prefix = cfg.junk_size[i];
-		__le32 type;
-
-		if (i == MSGIDX_TRANSPORT) {
-			if (skb->len < prefix + MESSAGE_MINIMUM_LENGTH)
-				continue;
-		} else if (skb->len != prefix + sizes[i]) {
-			continue;
-		}
-		if (!pskb_may_pull(skb, prefix + sizeof(type)))
-			return -EINVAL;
-		memcpy(&type, skb->data + prefix, sizeof(type));
-		if (!mh_validate(type, &cfg.headers[i]))
-			continue;
-		if (!pskb_may_pull(skb, prefix + sizes[i]))
-			return -EINVAL;
-		skb_pull(skb, prefix);
-		PACKET_CB(skb)->message_index = i;
+	if (unlikely(skb->len < sizeof(struct message_header)))
 		return 0;
-	}
-	return -EINVAL;
+	if (SKB_TYPE_LE32(skb) == cpu_to_le32(MESSAGE_DATA) &&
+	    skb->len >= MESSAGE_MINIMUM_LENGTH)
+		return sizeof(struct message_data);
+	if (SKB_TYPE_LE32(skb) == cpu_to_le32(MESSAGE_HANDSHAKE_INITIATION) &&
+	    skb->len == sizeof(struct message_handshake_initiation))
+		return sizeof(struct message_handshake_initiation);
+	if (SKB_TYPE_LE32(skb) == cpu_to_le32(MESSAGE_HANDSHAKE_RESPONSE) &&
+	    skb->len == sizeof(struct message_handshake_response))
+		return sizeof(struct message_handshake_response);
+	if (SKB_TYPE_LE32(skb) == cpu_to_le32(MESSAGE_HANDSHAKE_COOKIE) &&
+	    skb->len == sizeof(struct message_handshake_cookie))
+		return sizeof(struct message_handshake_cookie);
+	return 0;
 }
 
 static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 {
-	size_t data_offset, data_len;
+	size_t data_offset, data_len, header_len;
 	struct udphdr *udp;
 
 	if (unlikely(!wg_check_packet_protocol(skb) ||
@@ -103,7 +87,14 @@ static int prepare_skb_header(struct sk_buff *skb, struct wg_device *wg)
 	if (unlikely(skb->len != data_len))
 		/* Final len does not agree with calculated len */
 		return -EINVAL;
-	return prepare_awg_message(skb, wg);
+	header_len = validate_header_len(skb);
+	if (unlikely(!header_len))
+		return -EINVAL;
+	__skb_push(skb, data_offset);
+	if (unlikely(!pskb_may_pull(skb, data_offset + header_len)))
+		return -EINVAL;
+	__skb_pull(skb, data_offset);
+	return 0;
 }
 
 static void wg_receive_handshake_packet(struct wg_device *wg,
@@ -118,7 +109,7 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 	bool packet_needs_cookie;
 	bool under_load;
 
-	if (PACKET_CB(skb)->message_index == MSGIDX_HANDSHAKE_COOKIE) {
+	if (SKB_TYPE_LE32(skb) == cpu_to_le32(MESSAGE_HANDSHAKE_COOKIE)) {
 		net_dbg_skb_ratelimited("%s: Receiving cookie response from %pISpfsc\n",
 					wg->dev->name, skb);
 		wg_cookie_message_consume(
@@ -148,7 +139,8 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 		return;
 	}
 
-	if (PACKET_CB(skb)->message_index == MSGIDX_HANDSHAKE_INIT) {
+	switch (SKB_TYPE_LE32(skb)) {
+	case cpu_to_le32(MESSAGE_HANDSHAKE_INITIATION): {
 		struct message_handshake_initiation *message =
 			(struct message_handshake_initiation *)skb->data;
 
@@ -168,7 +160,9 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 				    wg->dev->name, peer->internal_id,
 				    &peer->endpoint.addr);
 		wg_packet_send_handshake_response(peer);
-	} else if (PACKET_CB(skb)->message_index == MSGIDX_HANDSHAKE_RESPONSE) {
+		break;
+	}
+	case cpu_to_le32(MESSAGE_HANDSHAKE_RESPONSE): {
 		struct message_handshake_response *message =
 			(struct message_handshake_response *)skb->data;
 
@@ -199,6 +193,8 @@ static void wg_receive_handshake_packet(struct wg_device *wg,
 			 */
 			wg_packet_send_keepalive(peer);
 		}
+		break;
+	}
 	}
 
 	if (unlikely(!peer)) {
@@ -563,7 +559,10 @@ void wg_packet_receive(struct wg_device *wg, struct sk_buff *skb)
 {
 	if (unlikely(prepare_skb_header(skb, wg) < 0))
 		goto err;
-	if (PACKET_CB(skb)->message_index != MSGIDX_TRANSPORT) {
+	switch (SKB_TYPE_LE32(skb)) {
+	case cpu_to_le32(MESSAGE_HANDSHAKE_INITIATION):
+	case cpu_to_le32(MESSAGE_HANDSHAKE_RESPONSE):
+	case cpu_to_le32(MESSAGE_HANDSHAKE_COOKIE): {
 		int cpu, ret = -EBUSY;
 
 		if (unlikely(!rng_is_initialized()))
@@ -586,9 +585,15 @@ void wg_packet_receive(struct wg_device *wg, struct sk_buff *skb)
 		/* Queues up a call to packet_process_queued_handshake_packets(skb): */
 		queue_work_on(cpu, wg->handshake_receive_wq,
 			      &per_cpu_ptr(wg->handshake_queue.worker, cpu)->work);
-	} else {
+		break;
+	}
+	case cpu_to_le32(MESSAGE_DATA):
 		PACKET_CB(skb)->ds = ip_tunnel_get_dsfield(ip_hdr(skb), skb);
 		wg_packet_consume_data(wg, skb);
+		break;
+	default:
+		WARN(1, "Non-exhaustive parsing of packet header lead to unknown packet type!\n");
+		goto err;
 	}
 	return;
 
