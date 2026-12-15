@@ -1,0 +1,611 @@
+#!/bin/sh
+# Magmucot lightweight zero-daemon telemetry (zero flash wear).
+set -eu
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+CFG_DIR=${MAGMUCOT_CFG_DIR:-/jffs/configs/magmucot}
+RUN_DIR=${MAGMUCOT_RUN_DIR:-/var/run/magmucot}
+CPU_PREV="$RUN_DIR/cpu-prev"
+CAKE_STATUS="/var/run/cake-qos.status"
+
+fail() {
+	printf 'magmucot-stats: %s\n' "$*" >&2
+	exit 1
+}
+
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN {
+		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
+		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+	}
+	{
+		if (NR > 1) printf "\\n"
+		line = $0
+		gsub(/\\/, "\\\\", line)
+		gsub(/"/, "\\\"", line)
+		if (line ~ /[\001-\037]/) {
+			out = ""
+			len = length(line)
+			for (i = 1; i <= len; i++) {
+				c = substr(line, i, 1)
+				if (c in ctrl) out = out ctrl[c]
+				else out = out c
+			}
+			line = out
+		}
+		printf "%s", line
+	}'
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+get_nvram() {
+	nvram get "$1" 2>/dev/null || true
+}
+
+get_wan_if() {
+	wif=$(get_nvram wan0_ifname)
+	case "$wif" in
+		''|*[!A-Za-z0-9_.-]*) wif=eth0 ;;
+	esac
+	printf '%s' "$wif"
+}
+
+proc_running() {
+	pr_name=$1
+	if command -v pidof >/dev/null 2>&1; then
+		pidof "$pr_name" >/dev/null 2>&1 && return 0
+	fi
+	for pf in /proc/[0-9]*/comm; do
+		[ -r "$pf" ] || continue
+		read -r cname < "$pf" 2>/dev/null || continue
+		[ "$cname" = "$pr_name" ] && return 0
+	done
+	return 1
+}
+
+cpu_json() {
+	tmp_now="$RUN_DIR/cpu-now.$$"
+	awk '/^cpu[0-9]*[[:space:]]/ {
+		tot = 0
+		for (i = 2; i <= NF; i++) tot += $i + 0
+		idle = ($5 + 0) + ($6 + 0)
+		printf "%s %.0f %.0f\n", $1, tot, idle
+	}' /proc/stat > "$tmp_now"
+	sampled=false
+	if [ -s "$CPU_PREV" ]; then
+		sampled=true
+	fi
+	out=$(awk -v sampled="$sampled" '
+	BEGIN { nc = 0; total_pct = 0 }
+	NR == FNR {
+		ptot[$1] = $2 + 0
+		pidle[$1] = $3 + 0
+		next
+	}
+	{
+		name = $1; tot = $2 + 0; idle = $3 + 0
+		pct = 0.0
+		if (sampled == "true" && (name in ptot)) {
+			dt = tot - ptot[name]
+			di = idle - pidle[name]
+			if (dt > 0 && di >= 0 && di <= dt) pct = ((dt - di) * 100.0) / dt
+		}
+		if (name == "cpu") {
+			total_pct = pct
+		} else {
+			cores[nc] = sprintf("{\"core\":\"%s\",\"usage_pct\":%.1f}", name, pct)
+			nc++
+		}
+	}
+	END {
+		printf "{\"sampled\":%s,\"total_pct\":%.1f,\"cores\":[", sampled, total_pct + 0
+		for (i = 0; i < nc; i++) {
+			if (i > 0) printf ","
+			printf "%s", cores[i]
+		}
+		printf "]}"
+	}' "$CPU_PREV" "$tmp_now" 2>/dev/null || awk '
+	BEGIN { n = 0; printf "{\"sampled\":false,\"total_pct\":0.0,\"cores\":[" }
+	{
+		if ($1 == "cpu") next
+		if (n > 0) printf ","
+		printf "{\"core\":\"%s\",\"usage_pct\":0.0}", $1
+		n++
+	}
+	END { printf "]}" }' "$tmp_now")
+	mv -f "$tmp_now" "$CPU_PREV"
+	printf '%s' "$out"
+}
+
+cpu_freq_mhz() {
+	if [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]; then
+		read -r khz < /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq || khz=""
+		if is_uint "$khz" && [ "$khz" -gt 0 ]; then
+			awk -v k="$khz" 'BEGIN { printf "%.0f", k / 1000.0 }'
+			return 0
+		fi
+	fi
+	printf '2000'
+}
+
+thermals_json() {
+	first=1
+	printf '['
+	for tz in /sys/class/thermal/thermal_zone*; do
+		[ -r "$tz/temp" ] || continue
+		read -r raw < "$tz/temp" 2>/dev/null || continue
+		case "$raw" in ''|*[!0-9-]*) continue ;; esac
+		tname=$(basename "$tz")
+		if [ -r "$tz/type" ]; then
+			read -r ttype < "$tz/type" 2>/dev/null || ttype="$tname"
+			[ -n "$ttype" ] && tname="$ttype"
+		fi
+		tc_val=$(awk -v r="$raw" 'BEGIN {
+			v = r + 0
+			if (v > 1000 || v < -1000) v = v / 1000.0
+			printf "%.1f", v
+		}')
+		if [ "$first" -eq 0 ]; then printf ','; fi
+		printf '{"name":"%s","temp_c":%s}' "$(json_esc "$tname")" "$tc_val"
+		first=0
+	done
+	if [ -r /proc/dmu/temperature ]; then
+		dmu_t=$(awk '{
+			if (match($0, /[0-9]+(\.[0-9]+)?/)) {
+				print substr($0, RSTART, RLENGTH)
+				exit
+			}
+		}' /proc/dmu/temperature 2>/dev/null || true)
+		if [ -n "$dmu_t" ]; then
+			if [ "$first" -eq 0 ]; then printf ','; fi
+			printf '{"name":"cpu_dmu","temp_c":%s}' "$dmu_t"
+		fi
+	fi
+	printf ']'
+}
+
+meminfo_json() {
+	awk '
+	BEGIN { mt=0; mf=0; ma=0; buf=0; cac=0; st=0; sf=0 }
+	$1 == "MemTotal:" { mt = $2 + 0 }
+	$1 == "MemFree:" { mf = $2 + 0 }
+	$1 == "MemAvailable:" { ma = $2 + 0 }
+	$1 == "Buffers:" { buf = $2 + 0 }
+	$1 == "Cached:" { cac = $2 + 0 }
+	$1 == "SwapTotal:" { st = $2 + 0 }
+	$1 == "SwapFree:" { sf = $2 + 0 }
+	END {
+		if (ma == 0) ma = mf + buf + cac
+		used = mt - ma
+		if (used < 0) used = 0
+		sused = st - sf
+		if (sused < 0) sused = 0
+		printf "{\"total_kb\":%.0f,\"used_kb\":%.0f,\"free_kb\":%.0f,\"available_kb\":%.0f,\"buffers_kb\":%.0f,\"cached_kb\":%.0f,\"swap_total_kb\":%.0f,\"swap_used_kb\":%.0f,\"swap_free_kb\":%.0f}", \
+			mt, used, mf, ma, buf, cac, st, sused, sf
+	}' /proc/meminfo
+}
+
+disk_entry() {
+	de_mp=$1
+	[ -d "$de_mp" ] || return 1
+	df -kP "$de_mp" 2>/dev/null | awk -v mp="$de_mp" '
+	function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+	NR == 2 {
+		tot = $2 + 0; used = $3 + 0; avail = $4 + 0
+		pct = (tot > 0) ? (used * 100.0) / tot : 0
+		printf "{\"mount\":\"%s\",\"total_kb\":%.0f,\"used_kb\":%.0f,\"avail_kb\":%.0f,\"pct\":%.1f}", esc(mp), tot, used, avail, pct
+		ok = 1
+	}
+	END { exit !ok }' || df -k "$de_mp" 2>/dev/null | awk -v mp="$de_mp" '
+	function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+	NR == 2 {
+		tot = $2 + 0; used = $3 + 0; avail = $4 + 0
+		pct = (tot > 0) ? (used * 100.0) / tot : 0
+		printf "{\"mount\":\"%s\",\"total_kb\":%.0f,\"used_kb\":%.0f,\"avail_kb\":%.0f,\"pct\":%.1f}", esc(mp), tot, used, avail, pct
+	}'
+}
+
+disks_json() {
+	first=1
+	printf '['
+	if [ -d /jffs ]; then
+		ent=$(disk_entry /jffs || true)
+		if [ -n "$ent" ]; then
+			printf '%s' "$ent"
+			first=0
+		fi
+	fi
+	if [ -r /proc/mounts ]; then
+		awk '{
+			mp = $2
+			gsub(/\\040/, " ", mp)
+			if (mp ~ /^\/tmp\/mnt\/[^\/]+$/) print mp
+		}' /proc/mounts | while IFS= read -r mp; do
+			ent=$(disk_entry "$mp" || true)
+			[ -n "$ent" ] && printf '%s\n' "$ent"
+		done | {
+			while IFS= read -r ent; do
+				if [ "$first" -eq 0 ]; then printf ','; fi
+				printf '%s' "$ent"
+				first=0
+			done
+		}
+	fi
+	printf ']'
+}
+
+vpn_ifaces_json() {
+	awk '
+	BEGIN { printf "["; n = 0 }
+	NR > 2 {
+		dev = $1
+		sub(/:.*/, "", dev)
+		if (dev ~ /^(tun|wgc|wgs|awg)[0-9]*$/) {
+			if (n > 0) printf ","
+			printf "\"%s\"", dev
+			n++
+		}
+	}
+	END { printf "]" }' /proc/net/dev 2>/dev/null || printf '[]'
+}
+
+cmd_sysinfo_json() {
+	cpu=$(cpu_json)
+	freq=$(cpu_freq_mhz)
+	therm=$(thermals_json)
+	mem=$(meminfo_json)
+	uptime_s=$(awk '{ print $1 + 0 }' /proc/uptime 2>/dev/null || printf '0')
+	load_json=$(awk '{ printf "{\"load1\":%.2f,\"load5\":%.2f,\"load15\":%.2f}", $1, $2, $3 }' /proc/loadavg 2>/dev/null || printf '{"load1":0,"load5":0,"load15":0}')
+	ct_cur=0
+	ct_max=0
+	if [ -r /proc/sys/net/netfilter/nf_conntrack_count ]; then
+		read -r ct_cur < /proc/sys/net/netfilter/nf_conntrack_count || ct_cur=0
+		is_uint "$ct_cur" || ct_cur=0
+	fi
+	if [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+		read -r ct_max < /proc/sys/net/netfilter/nf_conntrack_max || ct_max=0
+		is_uint "$ct_max" || ct_max=0
+	fi
+	disks=$(disks_json)
+	d_dnsmasq=false; proc_running dnsmasq && d_dnsmasq=true
+	d_stubby=false; proc_running stubby && d_stubby=true
+	d_agh=false; proc_running AdGuardHome && d_agh=true
+	vpn_ifs=$(vpn_ifaces_json)
+	fc_dis=$(get_nvram fc_disable)
+	rn_dis=$(get_nvram runner_disable)
+	fc_status=""
+	if [ -x /bin/fc ]; then
+		fc_status=$(/bin/fc status 2>/dev/null | head -n 1 || true)
+	fi
+	ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+	printf '{"timestamp":"%s","cpu":%s,"cpu_freq_mhz":%s,"thermals":%s,"memory":%s,"uptime_sec":%s,"loadavg":%s,"conntrack":{"count":%s,"max":%s},"disks":%s,"services":{"dns":{"dnsmasq":%s,"stubby":%s,"adguardhome":%s},"vpn_interfaces":%s,"hw_accel":{"fc_disable":"%s","runner_disable":"%s","status":"%s"}}}\n' \
+		"$ts" "$cpu" "$freq" "$therm" "$mem" "$uptime_s" "$load_json" \
+		"$ct_cur" "$ct_max" "$disks" \
+		"$d_dnsmasq" "$d_stubby" "$d_agh" "$vpn_ifs" \
+		"$(json_esc "$fc_dis")" "$(json_esc "$rn_dis")" "$(json_esc "$fc_status")"
+}
+
+interfaces_json() {
+	wan_if=$(get_wan_if)
+	awk -v wan="$wan_if" '
+	BEGIN { printf "["; n = 0 }
+	NR > 2 {
+		line = $0
+		colon = index(line, ":")
+		if (colon == 0) next
+		dev = substr(line, 1, colon - 1)
+		gsub(/[[:space:]]/, "", dev)
+		rest = substr(line, colon + 1)
+		split(rest, f)
+		role = ""
+		if (dev == wan) role = "wan"
+		else if (dev == "br0") role = "lan"
+		else if (dev ~ /^wl/) role = "wifi"
+		else if (dev ~ /^eth/) role = "wifi"
+		else if (dev ~ /^tun/) role = "openvpn"
+		else if (dev ~ /^wg[cs]/) role = "wireguard"
+		else if (dev ~ /^awg/) role = "amneziawg"
+		if (role == "") next
+		if (n > 0) printf ","
+		printf "{\"name\":\"%s\",\"role\":\"%s\",\"rx_bytes\":%.0f,\"rx_packets\":%.0f,\"rx_errs\":%.0f,\"rx_drop\":%.0f,\"tx_bytes\":%.0f,\"tx_packets\":%.0f,\"tx_errs\":%.0f,\"tx_drop\":%.0f}", \
+			dev, role, f[1] + 0, f[2] + 0, f[3] + 0, f[4] + 0, f[9] + 0, f[10] + 0, f[11] + 0, f[12] + 0
+		n++
+	}
+	END { printf "]" }' /proc/net/dev
+}
+
+arp_json() {
+	awk '
+	BEGIN { printf "{\"count\":"; cnt = 0 }
+	NR > 1 && $3 != "0x0" && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+		rows[cnt] = sprintf("{\"ip\":\"%s\",\"mac\":\"%s\",\"dev\":\"%s\"}", $1, $4, $6)
+		cnt++
+	}
+	END {
+		printf "%d,\"devices\":[", cnt
+		for (i = 0; i < cnt; i++) {
+			if (i > 0) printf ","
+			printf "%s", rows[i]
+		}
+		printf "]}"
+	}' /proc/net/arp 2>/dev/null || printf '{"count":0,"devices":[]}'
+}
+
+cmd_traffic_json() {
+	ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+	ifaces=$(interfaces_json)
+	arp=$(arp_json)
+	fc_dis=$(get_nvram fc_disable)
+	hw_caveat=false
+	hw_note=""
+	if [ "$fc_dis" = "0" ]; then
+		hw_caveat=true
+		hw_note="Flow Cache/Archer HW acceleration is enabled; offloaded flows may bypass netfilter and some software counters."
+	fi
+	vn_inst=false
+	vn_data="null"
+	if command -v vnstat >/dev/null 2>&1; then
+		vn_inst=true
+		vn_raw=$(vnstat --json 2>/dev/null || true)
+		case "$vn_raw" in
+			\{*\}) vn_data=$vn_raw ;;
+		esac
+	fi
+	printf '{"timestamp":"%s","hw_accel_caveat":%s,"hw_accel_note":"%s","interfaces":%s,"arp":%s,"vnstat_installed":%s,"vnstat":%s}\n' \
+		"$ts" "$hw_caveat" "$(json_esc "$hw_note")" "$ifaces" "$arp" "$vn_inst" "$vn_data"
+}
+
+cmd_export() {
+	fmt=${1:-json}
+	case "$fmt" in
+		json) cmd_traffic_json ;;
+		csv)
+			ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+			wan_if=$(get_wan_if)
+			printf 'timestamp,scope,interface,role_or_period,rx_bytes,tx_bytes,rx_packets,tx_packets\n'
+			awk -v ts="$ts" -v wan="$wan_if" '
+			NR > 2 {
+				line = $0
+				colon = index(line, ":")
+				if (colon == 0) next
+				dev = substr(line, 1, colon - 1)
+				gsub(/[[:space:]]/, "", dev)
+				split(substr(line, colon + 1), f)
+				role = ""
+				if (dev == wan) role = "wan"
+				else if (dev == "br0") role = "lan"
+				else if (dev ~ /^wl/ || dev ~ /^eth/) role = "wifi"
+				else if (dev ~ /^tun/) role = "openvpn"
+				else if (dev ~ /^wg[cs]/) role = "wireguard"
+				else if (dev ~ /^awg/) role = "amneziawg"
+				if (role == "") next
+				printf "%s,live,%s,%s,%.0f,%.0f,%.0f,%.0f\n", ts, dev, role, f[1] + 0, f[9] + 0, f[2] + 0, f[10] + 0
+			}' /proc/net/dev
+			if command -v vnstat >/dev/null 2>&1; then
+				vnstat --json 2>/dev/null | awk -v ts="$ts" '
+				{
+					buf = buf " " $0
+				}
+				END {
+					if (length(buf) < 5) exit 0
+					# Extract per-interface hour/day/month/top byte records if present.
+					cur_if = "vnstat"
+					if (match(buf, /"name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+						s = substr(buf, RSTART, RLENGTH)
+						sub(/^[^:]*:[[:space:]]*"/, "", s); sub(/"$/, "", s)
+						cur_if = s
+					}
+					# Walk day/month/hour/top blocks conservatively.
+					split("hour day month top", scopes, " ")
+					for (si = 1; si <= 4; si++) {
+						sc = scopes[si]
+						pat = "\"" sc "\"[[:space:]]*:[[:space:]]*\\["
+						tmp = buf
+						if (match(tmp, pat)) {
+							sub_s = substr(tmp, RSTART + RLENGTH)
+							# Parse top-level objects in array using brace depth (handles nested date/time).
+							pos = 1; slen = length(sub_s)
+							while (pos <= slen) {
+								ch = substr(sub_s, pos, 1)
+								if (ch == "]") break
+								if (ch == "{") {
+									depth = 1; ostart = pos; pos++
+									while (pos <= slen && depth > 0) {
+										c2 = substr(sub_s, pos, 1)
+										if (c2 == "{") depth++
+										else if (c2 == "}") depth--
+										pos++
+									}
+									obj = substr(sub_s, ostart, pos - ostart)
+									rx = 0; tx = 0; per = sc
+									if (match(obj, /"rx"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+										v = substr(obj, RSTART, RLENGTH); sub(/.*:/, "", v); gsub(/[[:space:]]/, "", v); rx = v + 0
+									}
+									if (match(obj, /"tx"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+										v = substr(obj, RSTART, RLENGTH); sub(/.*:/, "", v); gsub(/[[:space:]]/, "", v); tx = v + 0
+									}
+									if (match(obj, /"year"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+										y = substr(obj, RSTART, RLENGTH); sub(/.*:/, "", y); gsub(/[[:space:]]/, "", y)
+										per = y
+										if (match(obj, /"month"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+											m = substr(obj, RSTART, RLENGTH); sub(/.*:/, "", m); gsub(/[[:space:]]/, "", m)
+											per = sprintf("%s-%02d", per, m + 0)
+										}
+										if (match(obj, /"day"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+											d = substr(obj, RSTART, RLENGTH); sub(/.*:/, "", d); gsub(/[[:space:]]/, "", d)
+											per = sprintf("%s-%02d", per, d + 0)
+										}
+										if (match(obj, /"hour"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+											h = substr(obj, RSTART, RLENGTH); sub(/.*:/, "", h); gsub(/[[:space:]]/, "", h)
+											per = sprintf("%sT%02d", per, h + 0)
+										}
+									}
+									printf "%s,vnstat_%s,%s,%s,%.0f,%.0f,0,0\n", ts, sc, cur_if, per, rx, tx
+								} else {
+									pos++
+								}
+							}
+						}
+					}
+				}' || true
+			fi
+			;;
+		*) fail "usage: export <json|csv>" ;;
+	esac
+}
+
+parse_tc_text() {
+	pt_dev=$1
+	awk -v dev="$pt_dev" '
+	function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+	function flush() {
+		if (qkind == "") return
+		if (in_tins && ntin > 0 && tins_json == "") {
+			for (i = 0; i < ntin; i++) {
+				if (i > 0) tins_json = tins_json ","
+				ecn += tm[i]
+				tins_json = tins_json sprintf("{\"name\":\"%s\",\"pk_delay\":\"%s\",\"av_delay\":\"%s\",\"sp_delay\":\"%s\",\"bytes\":%.0f,\"drops\":%.0f,\"marks\":%.0f}", \
+					esc(tname[i]), esc(pk[i]), esc(av[i]), esc(sp[i]), tb[i], td[i], tm[i])
+			}
+		}
+		if (qcount > 0) printf ","
+		printf "{\"dev\":\"%s\",\"qdisc\":\"%s\",\"handle\":\"%s\",\"parent\":\"%s\",\"sent_bytes\":%.0f,\"sent_packets\":%.0f,\"dropped\":%.0f,\"overlimits\":%.0f,\"requeues\":%.0f,\"backlog_bytes\":%.0f,\"backlog_packets\":%.0f,\"ecn_marks\":%.0f,\"tins\":[%s]}", \
+			esc(dev), esc(qkind), esc(handle), esc(parent), sent_b, sent_p, dropped, overlim, requeues, bl_b, bl_p, ecn, tins_json
+		qcount++
+		qkind = ""; handle = ""; parent = ""; sent_b = 0; sent_p = 0; dropped = 0; overlim = 0; requeues = 0; bl_b = 0; bl_p = 0; ecn = 0; tins_json = ""; tin_n = 0; in_tins = 0
+	}
+	BEGIN { qkind = ""; qcount = 0; printf "[" }
+	/^qdisc / {
+		flush()
+		qkind = $2
+		handle = $3
+		parent = "root"
+		for (i = 4; i <= NF; i++) {
+			if ($i == "root") { parent = "root"; break }
+			if ($i == "parent" && i + 1 <= NF) { parent = $(i + 1); break }
+		}
+		next
+	}
+	qkind != "" && /Sent [0-9]+ bytes [0-9]+ pkt/ {
+		for (i = 1; i <= NF; i++) {
+			tok = $i; gsub(/[(),]/, "", tok)
+			if (tok == "Sent" && i + 3 <= NF) { sent_b = $(i+1) + 0; sent_p = $(i+3) + 0 }
+			if (tok == "dropped" && i + 1 <= NF) { v = $(i+1); gsub(/[^0-9]/, "", v); dropped = v + 0 }
+			if (tok == "overlimits" && i + 1 <= NF) { v = $(i+1); gsub(/[^0-9]/, "", v); overlim = v + 0 }
+			if (tok == "requeues" && i + 1 <= NF) { v = $(i+1); gsub(/[^0-9]/, "", v); requeues = v + 0 }
+		}
+		next
+	}
+	qkind != "" && /backlog [0-9]+b [0-9]+p/ {
+		for (i = 1; i <= NF; i++) {
+			if ($i == "backlog" && i + 2 <= NF) {
+				vb = $(i+1); gsub(/[^0-9]/, "", vb); bl_b = vb + 0
+				vp = $(i+2); gsub(/[^0-9]/, "", vp); bl_p = vp + 0
+			}
+		}
+		next
+	}
+	qkind != "" && /ecn_mark / {
+		for (i = 1; i <= NF; i++) {
+			if ($i == "ecn_mark" && i + 1 <= NF) { v = $(i+1); gsub(/[^0-9]/, "", v); ecn = v + 0 }
+		}
+		next
+	}
+	qkind == "cake" && /^[[:space:]]+Tin [0-9]+/ {
+		in_tins = 1
+		# Format: Tin 0 Tin 1 ...
+		ntin = 0
+		for (i = 1; i <= NF; i++) {
+			if ($i == "Tin" && i + 1 <= NF) {
+				tname[ntin] = "Tin " $(i+1)
+				pk[ntin] = ""; av[ntin] = ""; sp[ntin] = ""; tb[ntin] = 0; td[ntin] = 0; tm[ntin] = 0
+				ntin++
+			}
+		}
+		next
+	}
+	in_tins && /^[[:space:]]+pk_delay/ {
+		for (i = 2; i <= NF && (i-2) < ntin; i++) pk[i-2] = $i
+		next
+	}
+	in_tins && /^[[:space:]]+av_delay/ {
+		for (i = 2; i <= NF && (i-2) < ntin; i++) av[i-2] = $i
+		next
+	}
+	in_tins && /^[[:space:]]+sp_delay/ {
+		for (i = 2; i <= NF && (i-2) < ntin; i++) sp[i-2] = $i
+		next
+	}
+	in_tins && /^[[:space:]]+bytes/ {
+		for (i = 2; i <= NF && (i-2) < ntin; i++) { v = $i; gsub(/[^0-9]/, "", v); tb[i-2] = v + 0 }
+		next
+	}
+	in_tins && /^[[:space:]]+drops/ {
+		for (i = 2; i <= NF && (i-2) < ntin; i++) { v = $i; gsub(/[^0-9]/, "", v); td[i-2] = v + 0 }
+		next
+	}
+	in_tins && /^[[:space:]]+marks/ {
+		for (i = 2; i <= NF && (i-2) < ntin; i++) { v = $i; gsub(/[^0-9]/, "", v); tm[i-2] = v + 0 }
+		tins_json = ""
+		for (i = 0; i < ntin; i++) {
+			if (i > 0) tins_json = tins_json ","
+			ecn += tm[i]
+			tins_json = tins_json sprintf("{\"name\":\"%s\",\"pk_delay\":\"%s\",\"av_delay\":\"%s\",\"sp_delay\":\"%s\",\"bytes\":%.0f,\"drops\":%.0f,\"marks\":%.0f}", \
+				esc(tname[i]), esc(pk[i]), esc(av[i]), esc(sp[i]), tb[i], td[i], tm[i])
+		}
+		in_tins = 0
+		next
+	}
+	END { flush(); printf "]" }'
+}
+
+qdisc_for_dev() {
+	qd_dev=$1
+	if ! command -v tc >/dev/null 2>&1; then
+		printf '[]'
+		return 0
+	fi
+	j_out=$(tc -s -j qdisc show dev "$qd_dev" 2>/dev/null || true)
+	case "$j_out" in
+		\[*\]) printf '%s' "$j_out"; return 0 ;;
+	esac
+	tc -s qdisc show dev "$qd_dev" 2>/dev/null | parse_tc_text "$qd_dev" || printf '[]'
+}
+
+cmd_qos_json() {
+	wan_if=$(get_wan_if)
+	ifb_if="ifb4$wan_if"
+	fc_dis=$(get_nvram fc_disable)
+	rn_dis=$(get_nvram runner_disable)
+	cake_st=""
+	if [ -r "$CAKE_STATUS" ]; then
+		cake_st=$(cat "$CAKE_STATUS" 2>/dev/null || true)
+	fi
+	wan_q=$(qdisc_for_dev "$wan_if")
+	ifb_q="[]"
+	if [ -d "/sys/class/net/$ifb_if" ]; then
+		ifb_q=$(qdisc_for_dev "$ifb_if")
+	fi
+	printf '{"wan_if":"%s","ifb_if":"%s","fc_disable":"%s","runner_disable":"%s","cake_status":"%s","wan_qdiscs":%s,"ifb_qdiscs":%s}\n' \
+		"$(json_esc "$wan_if")" "$(json_esc "$ifb_if")" \
+		"$(json_esc "$fc_dis")" "$(json_esc "$rn_dis")" \
+		"$(json_esc "$cake_st")" "$wan_q" "$ifb_q"
+}
+
+mkdir -p "$RUN_DIR"
+case "${1:-}" in
+	sysinfo-json) cmd_sysinfo_json ;;
+	traffic-json) cmd_traffic_json ;;
+	export) shift; cmd_export "$@" ;;
+	qos-json) cmd_qos_json ;;
+	*) fail "usage: sysinfo-json | traffic-json | export <json|csv> | qos-json" ;;
+esac

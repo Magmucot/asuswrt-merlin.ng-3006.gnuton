@@ -13688,7 +13688,9 @@ start_services(void)
 #endif
 
 #ifdef RTBE58U
-	if (f_exists("/jffs/configs/usb-webdav/share"))
+	if (f_exists("/usr/sbin/magmucot-svc"))
+		eval("/usr/sbin/magmucot-svc", "boot");
+	else if (f_exists("/jffs/configs/usb-webdav/share"))
 		eval("/usr/sbin/usb-webdav", "start");
 #endif
 	run_custom_script("services-start", 0, NULL, NULL);
@@ -13701,7 +13703,9 @@ stop_services(void)
 {
 	run_custom_script("services-stop", 0, NULL, NULL);
 #ifdef RTBE58U
-	if (f_exists("/jffs/configs/usb-webdav/share"))
+	if (f_exists("/usr/sbin/magmucot-svc"))
+		eval("/usr/sbin/magmucot-svc", "shutdown");
+	else if (f_exists("/jffs/configs/usb-webdav/share"))
 		eval("/usr/sbin/usb-webdav", "stop");
 #endif
 #ifdef RTCONFIG_GTBOOSTER

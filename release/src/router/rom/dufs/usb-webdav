@@ -14,11 +14,85 @@ fail() {
 	exit 1
 }
 
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN {
+		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
+		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+	}
+	{
+		if (NR > 1) printf "\\n"
+		line = $0
+		gsub(/\\/, "\\\\", line)
+		gsub(/"/, "\\\"", line)
+		if (line ~ /[\001-\037]/) {
+			out = ""
+			len = length(line)
+			for (i = 1; i <= len; i++) {
+				c = substr(line, i, 1)
+				if (c in ctrl) out = out ctrl[c]
+				else out = out c
+			}
+			line = out
+		}
+		printf "%s", line
+	}'
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+strip_lz() {
+	v=${1:-0}
+	while [ "${v#0}" != "$v" ] && [ "$v" != "0" ]; do
+		v=${v#0}
+	done
+	printf '%s' "${v:-0}"
+}
+
+validate_port() {
+	is_uint "${1:-}" || fail "invalid port"
+	vp=$(strip_lz "$1")
+	if [ "$vp" -lt 1024 ] || [ "$vp" -gt 65535 ]; then
+		fail "port must be 1024..65535"
+	fi
+	printf '%s' "$vp"
+}
+
+validate_username() {
+	case "${1:-}" in
+		''|*[!A-Za-z0-9_-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 32 ]
+}
+
+load_port() {
+	if [ -s "$cfg/port" ]; then
+		read -r cfg_port < "$cfg/port" || cfg_port=""
+		port=$(validate_port "$cfg_port")
+	fi
+}
+
+load_max_upload_mb() {
+	max_upload_mb=0
+	if [ -s "$cfg/max_upload_mb" ]; then
+		read -r cfg_max < "$cfg/max_upload_mb" || cfg_max=""
+		if is_uint "$cfg_max"; then
+			max_upload_mb=$(strip_lz "$cfg_max")
+		fi
+	fi
+}
+
 running() {
 	[ -s "$run/pid" ] || return 1
 	read -r pid < "$run/pid" || return 1
 	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-	[ "$(readlink "/proc/$pid/exe")" = "$server" ]
+	[ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" = "$server" ]
 }
 
 stop_server() {
@@ -54,17 +128,87 @@ lan_address() {
 		fail "LAN address unavailable"
 }
 
+build_auth_and_mode() {
+	allow_write=0
+	[ "$mode" = rw ] && allow_write=1
+	printf 'auth:\n  - "dav:%s@/:%s"\n' "$hash" "$mode" > "$run/auth.yaml"
+	if [ -s "$cfg/users" ]; then
+		while IFS=: read -r u_name u_hash u_mode _extra || [ -n "$u_name" ]; do
+			[ -n "$u_name" ] || continue
+			case "$u_name" in '#'*) continue ;; esac
+			validate_username "$u_name" || fail "invalid extra username"
+			[ "$u_name" != "dav" ] || fail "reserved username dav in users file"
+			case "$u_hash" in
+				'$6$'*) ;;
+				*) fail "invalid extra password hash" ;;
+			esac
+			case "$u_hash" in
+				*[[:space:]\"\'\\@]*) fail "invalid extra password hash" ;;
+			esac
+			case "$u_mode" in
+				ro) ;;
+				rw) allow_write=1 ;;
+				*) fail "invalid extra user mode" ;;
+			esac
+			printf '  - "%s:%s@/:%s"\n' "$u_name" "$u_hash" "$u_mode" >> "$run/auth.yaml"
+		done < "$cfg/users"
+	fi
+}
+
+list_users_json() {
+	first=1
+	printf '['
+	if [ -s "$cfg/mode" ]; then
+		read -r p_mode < "$cfg/mode" || p_mode="ro"
+		case "$p_mode" in ro|rw) ;; *) p_mode="ro" ;; esac
+		printf '{"username":"dav","mode":"%s"}' "$p_mode"
+		first=0
+	fi
+	if [ -s "$cfg/users" ]; then
+		while IFS=: read -r u_name _u_hash u_mode _extra || [ -n "$u_name" ]; do
+			[ -n "$u_name" ] || continue
+			case "$u_name" in '#'*) continue ;; esac
+			validate_username "$u_name" || continue
+			case "$u_mode" in ro|rw) ;; *) u_mode="ro" ;; esac
+			if [ "$first" -eq 0 ]; then printf ','; fi
+			printf '{"username":"%s","mode":"%s"}' "$(json_esc "$u_name")" "$u_mode"
+			first=0
+		done < "$cfg/users"
+	fi
+	printf ']'
+}
+
+cert_info_fields() {
+	ci_fp=""
+	ci_iss=""
+	ci_nb=""
+	ci_na=""
+	if [ -s "$cfg/cert.pem" ] && command -v openssl >/dev/null 2>&1; then
+		ci_raw=$(openssl x509 -in "$cfg/cert.pem" -noout -fingerprint -sha256 -issuer -dates 2>/dev/null || true)
+		ci_fp=$(printf '%s\n' "$ci_raw" | awk -F= '/Fingerprint=/ { print substr($0, index($0, "=") + 1); exit }')
+		ci_iss=$(printf '%s\n' "$ci_raw" | awk '/^issuer=/ { sub(/^issuer=[[:space:]]*/, ""); print; exit }')
+		ci_nb=$(printf '%s\n' "$ci_raw" | awk '/^notBefore=/ { sub(/^notBefore=/, ""); print; exit }')
+		ci_na=$(printf '%s\n' "$ci_raw" | awk '/^notAfter=/ { sub(/^notAfter=/, ""); print; exit }')
+	fi
+}
+
+generate_cert() {
+	openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+		-nodes -days 365 -config /dev/null -subj "/CN=$ip" \
+		-addext "subjectAltName=IP:$ip" -keyout "$cfg/key.new" -out "$cfg/cert.new"
+}
+
 start_server() {
 	[ -s "$cfg/share" ] || return 0
 	running && return 0
+	load_port
 	read -r share < "$cfg/share"
 	check_share
 	[ -d "$share" ] || fail "share missing"
 	lan_address
 	read -r mode < "$cfg/mode"
 	case "$mode" in
-		ro) set -- ;;
-		rw) set -- --allow-upload --allow-delete ;;
+		ro|rw) ;;
 		*) fail "invalid access mode" ;;
 	esac
 	read -r hash < "$cfg/password"
@@ -73,7 +217,12 @@ start_server() {
 	# Keep JFFS private. Only the dedicated service group can read these copies.
 	cp "$cfg/cert.pem" "$run/cert.pem"
 	cp "$cfg/key.pem" "$run/key.pem"
-	printf 'auth:\n  - "dav:%s@/:%s"\n' "$hash" "$mode" > "$run/auth.yaml"
+	build_auth_and_mode
+	if [ "$allow_write" -eq 1 ]; then
+		set -- --allow-upload --allow-delete
+	else
+		set --
+	fi
 	chown 0:65532 "$run" "$run/key.pem" "$run/cert.pem" "$run/auth.yaml"
 	chmod 0710 "$run"
 	chmod 0640 "$run/key.pem" "$run/cert.pem" "$run/auth.yaml"
@@ -116,9 +265,7 @@ case "${1:-}" in
 		trap ': > "$run/secret"' EXIT
 		openssl rand -hex 16 > "$run/secret"
 		openssl passwd -6 -stdin < "$run/secret" > "$cfg/password.new"
-		openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-			-nodes -days 365 -config /dev/null -subj "/CN=$ip" \
-			-addext "subjectAltName=IP:$ip" -keyout "$cfg/key.new" -out "$cfg/cert.new"
+		generate_cert
 		stop_server
 		mv "$cfg/password.new" "$cfg/password"
 		mv "$cfg/key.new" "$cfg/key.pem"
@@ -146,5 +293,165 @@ case "${1:-}" in
 		if running; then echo "running ($pid)"; else echo stopped; fi
 		if [ -s "$cfg/share" ]; then cat "$cfg/share" "$cfg/mode"; else echo disabled; fi
 		;;
-	*) fail "enable /tmp/mnt/VOLUME/FOLDER [ro|rw] | status | start | stop | disable" ;;
+	status-json)
+		load_port
+		load_max_upload_mb
+		s_run=false
+		s_pid=0
+		if running; then s_run=true; s_pid=$pid; fi
+		s_en=false
+		s_share=""
+		s_mode=""
+		if [ -s "$cfg/share" ]; then
+			s_en=true
+			read -r s_share < "$cfg/share" || s_share=""
+			[ -s "$cfg/mode" ] && read -r s_mode < "$cfg/mode" || s_mode=""
+		fi
+		{ s_ip=$(nvram get lan_ipaddr); } 2>/dev/null || s_ip=""
+		s_url=""
+		if [ "$s_en" = true ] && [ -n "$s_ip" ]; then
+			s_url="https://$s_ip:$port/"
+		fi
+		cert_info_fields
+		s_users=$(list_users_json)
+		# Note: dufs v0.47.0 has no --max-upload-size flag; max_upload_mb is informational only.
+		printf '{"running":%s,"pid":%s,"enabled":%s,"share":"%s","mode":"%s","port":%s,"lan_ip":"%s","url":"%s","max_upload_mb":%s,"cert_fingerprint":"%s","cert_expires":"%s","users":%s}\n' \
+			"$s_run" "$s_pid" "$s_en" \
+			"$(json_esc "$s_share")" "$(json_esc "$s_mode")" "$port" \
+			"$(json_esc "$s_ip")" "$(json_esc "$s_url")" "$max_upload_mb" \
+			"$(json_esc "$ci_fp")" "$(json_esc "$ci_na")" "$s_users"
+		;;
+	list-volumes)
+		awk -v root="/tmp/mnt" '
+		{
+			mp = $2
+			gsub(/\\040/, " ", mp)
+			prefix = root "/"
+			if (index(mp, prefix) == 1) {
+				rest = substr(mp, length(prefix) + 1)
+				if (rest != "" && index(rest, "/") == 0) print mp
+			}
+		}' /proc/mounts 2>/dev/null | awk '!seen[$0]++' | {
+			first_v=1
+			printf '['
+			while IFS= read -r vol; do
+				[ -d "$vol" ] || continue
+				[ ! -L "$vol" ] || continue
+				[ "$(readlink -f "$vol" 2>/dev/null || true)" = "$vol" ] || continue
+				vname=${vol##*/}
+				[ "$first_v" -eq 0 ] && printf ','
+				printf '{"volume":"%s","name":"%s","folders":[' "$(json_esc "$vol")" "$(json_esc "$vname")"
+				first_f=1
+				for sub in "$vol"/*; do
+					[ -d "$sub" ] || continue
+					[ ! -L "$sub" ] || continue
+					[ "$(readlink -f "$sub" 2>/dev/null || true)" = "$sub" ] || continue
+					[ "$first_f" -eq 0 ] && printf ','
+					printf '"%s"' "$(json_esc "$sub")"
+					first_f=0
+				done
+				printf ']}'
+				first_v=0
+			done
+			printf ']\n'
+		}
+		;;
+	logs)
+		if [ -f "$run/log" ]; then
+			tail -n 100 "$run/log"
+		fi
+		;;
+	cert-info)
+		[ -s "$cfg/cert.pem" ] || fail "certificate missing"
+		cert_info_fields
+		printf '{"fingerprint":"%s","issuer":"%s","not_before":"%s","not_after":"%s"}\n' \
+			"$(json_esc "$ci_fp")" "$(json_esc "$ci_iss")" \
+			"$(json_esc "$ci_nb")" "$(json_esc "$ci_na")"
+		;;
+	regen-cert)
+		[ -d "$cfg" ] || fail "service not configured"
+		lan_address
+		was_running=0
+		running && was_running=1
+		generate_cert
+		if [ "$was_running" -eq 1 ]; then stop_server; fi
+		mv "$cfg/key.new" "$cfg/key.pem"
+		mv "$cfg/cert.new" "$cfg/cert.pem"
+		if [ "$was_running" -eq 1 ]; then start_server; fi
+		openssl x509 -in "$cfg/cert.pem" -noout -fingerprint -sha256
+		;;
+	set-config)
+		new_port=$(validate_port "${2:-}")
+		mkdir -p "$cfg"
+		was_running=0
+		running && was_running=1
+		printf '%s\n' "$new_port" > "$cfg/port.new"
+		mv "$cfg/port.new" "$cfg/port"
+		if [ "$was_running" -eq 1 ]; then
+			stop_server
+			start_server >/dev/null
+		fi
+		printf '{"ok":true,"port":%s}\n' "$new_port"
+		;;
+	add-user)
+		u_name=${2:-}
+		u_mode=${3:-ro}
+		validate_username "$u_name" || fail "invalid username (1..32 chars, [a-zA-Z0-9_-])"
+		[ "$u_name" != "dav" ] || fail "cannot override primary user dav"
+		case "$u_mode" in ro|rw) ;; *) fail "expected ro or rw" ;; esac
+		mkdir -p "$cfg"
+		trap ': > "$run/secret"' EXIT
+		chmod 0600 "$run/secret" 2>/dev/null || true
+		cat > "$run/secret"
+		chmod 0600 "$run/secret"
+		[ -s "$run/secret" ] || fail "empty password on stdin"
+		# Reject control chars other than a trailing newline.
+		if awk 'NR > 1 { exit 1 } /[\001-\010\013-\037]/ { exit 1 }' "$run/secret"; then
+			:
+		else
+			fail "password must be a single line without control characters"
+		fi
+		openssl passwd -6 -stdin < "$run/secret" > "$cfg/userhash.new"
+		: > "$run/secret"
+		read -r u_hash < "$cfg/userhash.new" || u_hash=""
+		rm -f "$cfg/userhash.new"
+		case "$u_hash" in
+			'$6$'*) ;;
+			*) fail "password hashing failed" ;;
+		esac
+		tmp_users="$cfg/users.new"
+		: > "$tmp_users"
+		if [ -f "$cfg/users" ]; then
+			awk -F: -v u="$u_name" '$1 != u && NF >= 3 { print }' "$cfg/users" >> "$tmp_users" || true
+		fi
+		printf '%s:%s:%s\n' "$u_name" "$u_hash" "$u_mode" >> "$tmp_users"
+		chmod 0600 "$tmp_users"
+		was_running=0
+		running && was_running=1
+		mv "$tmp_users" "$cfg/users"
+		if [ "$was_running" -eq 1 ]; then
+			stop_server
+			start_server >/dev/null
+		fi
+		printf '{"ok":true,"username":"%s","mode":"%s"}\n' "$(json_esc "$u_name")" "$u_mode"
+		;;
+	del-user)
+		u_name=${2:-}
+		validate_username "$u_name" || fail "invalid username"
+		[ "$u_name" != "dav" ] || fail "cannot delete primary user dav"
+		if [ -f "$cfg/users" ]; then
+			tmp_users="$cfg/users.new"
+			awk -F: -v u="$u_name" '$1 != u && NF >= 3 { print }' "$cfg/users" > "$tmp_users" || true
+			chmod 0600 "$tmp_users"
+			was_running=0
+			running && was_running=1
+			mv "$tmp_users" "$cfg/users"
+			if [ "$was_running" -eq 1 ]; then
+				stop_server
+				start_server >/dev/null
+			fi
+		fi
+		printf '{"ok":true,"deleted":"%s"}\n' "$(json_esc "$u_name")"
+		;;
+	*) fail "enable /tmp/mnt/VOLUME/FOLDER [ro|rw] | status | status-json | list-volumes | logs | cert-info | regen-cert | set-config <port> | add-user <user> <ro|rw> | del-user <user> | start | stop | disable" ;;
 esac

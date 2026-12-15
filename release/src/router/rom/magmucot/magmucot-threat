@@ -1,0 +1,977 @@
+#!/bin/sh
+# Magmucot Threat Guard: lightweight local ipset blocklist manager for ASUS RT-BE58U.
+# Preserves Broadcom Archer / Flow Cache by using kernel ipset match rules in one chain.
+set -eu
+_ORIG_PATH=${PATH:-}
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+if [ -z "${GATEWAY_INTERFACE:-}" ] && ! command -v awk >/dev/null 2>&1; then
+	PATH="${PATH}${_ORIG_PATH:+:$_ORIG_PATH}"
+fi
+umask 077
+
+if [ -z "${GATEWAY_INTERFACE:-}" ]; then
+	CFG_DIR=${MAGMUCOT_CFG_DIR:-/jffs/configs/magmucot}
+	RUN_DIR=${MAGMUCOT_RUN_DIR:-/var/run/magmucot}
+	NVRAM_BIN=${MAGMUCOT_NVRAM:-nvram}
+	CURL_BIN=${MAGMUCOT_CURL:-curl}
+	IPSET_BIN=${MAGMUCOT_IPSET:-ipset}
+	IPTABLES_BIN=${MAGMUCOT_IPTABLES:-iptables}
+	IP6TABLES_BIN=${MAGMUCOT_IP6TABLES:-ip6tables}
+	ALLOW_TEST_HTTP=${MAGMUCOT_TEST_HTTP:-0}
+	URL_SPAMHAUS_V4=${MAGMUCOT_SPAMHAUS_V4_URL:-https://www.spamhaus.org/drop/drop.txt}
+	URL_SPAMHAUS_V6=${MAGMUCOT_SPAMHAUS_V6_URL:-https://www.spamhaus.org/drop/dropv6.txt}
+	URL_FIREHOL_L1=${MAGMUCOT_FIREHOL_L1_URL:-https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset}
+	URL_FEODO=${MAGMUCOT_FEODO_URL:-https://feodotracker.abuse.ch/downloads/ipblocklist.txt}
+	URL_URLHAUS=${MAGMUCOT_URLHAUS_URL:-}
+else
+	CFG_DIR=/jffs/configs/magmucot
+	RUN_DIR=/var/run/magmucot
+	NVRAM_BIN=nvram
+	CURL_BIN=curl
+	IPSET_BIN=ipset
+	IPTABLES_BIN=iptables
+	IP6TABLES_BIN=ip6tables
+	ALLOW_TEST_HTTP=0
+	URL_SPAMHAUS_V4=https://www.spamhaus.org/drop/drop.txt
+	URL_SPAMHAUS_V6=https://www.spamhaus.org/drop/dropv6.txt
+	URL_FIREHOL_L1=https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset
+	URL_FEODO=https://feodotracker.abuse.ch/downloads/ipblocklist.txt
+	URL_URLHAUS=
+fi
+
+THREAT_DIR="$CFG_DIR/threat"
+CONF_FILE="$THREAT_DIR/config.conf"
+ATTR_FILE="$THREAT_DIR/attribution.txt"
+URLHAUS_KEY_FILE="$THREAT_DIR/urlhaus.key"
+ALLOW4_FILE="$THREAT_DIR/allow_v4.txt"
+ALLOW6_FILE="$THREAT_DIR/allow_v6.txt"
+DENY4_FILE="$THREAT_DIR/deny_v4.txt"
+DENY6_FILE="$THREAT_DIR/deny_v6.txt"
+GOOD4_FILE="$THREAT_DIR/last_good_v4.txt.gz"
+GOOD6_FILE="$THREAT_DIR/last_good_v6.txt.gz"
+LEGACY_GOOD4_FILE="$THREAT_DIR/last_good_v4.txt"
+LEGACY_GOOD6_FILE="$THREAT_DIR/last_good_v6.txt"
+
+ACTIVE_FLAG="$RUN_DIR/threat.active"
+STATUS_FILE="$RUN_DIR/threat.status"
+LOG_FILE="$RUN_DIR/threat.log"
+LOCK_FILE="$RUN_DIR/threat.lock"
+ERR_FILE="$RUN_DIR/state/threat-guard.error"
+
+CHAIN="MAGMUCOT_THREAT"
+SET_T4="magmucot_threat4"
+SET_T6="magmucot_threat6"
+SET_A4="magmucot_allow4"
+SET_A6="magmucot_allow6"
+SET_D4="magmucot_deny4"
+SET_D6="magmucot_deny6"
+
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN { first = 1 }
+	{
+		if (!first) printf "\\n"
+		first = 0
+		s = $0
+		gsub(/\\/, "\\\\", s)
+		gsub(/"/, "\\\"", s)
+		gsub(/\r/, "\\r", s)
+		gsub(/\t/, "\\t", s)
+		gsub(/[\001-\010\013\014\016-\037]/, "", s)
+		printf "%s", s
+	}'
+}
+
+ensure_dirs() {
+	mkdir -p "$THREAT_DIR" "$RUN_DIR" "$RUN_DIR/state"
+	chmod 0700 "$CFG_DIR" "$THREAT_DIR" "$RUN_DIR" "$RUN_DIR/state" 2>/dev/null || true
+}
+
+append_log() {
+	ensure_dirs
+	_ts=$(date '+%Y-%m-%d %H:%M:%S')
+	printf '%s %s\n' "$_ts" "$*" >> "$LOG_FILE"
+	chmod 0600 "$LOG_FILE" 2>/dev/null || true
+	_lc=$(wc -l < "$LOG_FILE" 2>/dev/null | awk '{print $1+0}')
+	if [ "${_lc:-0}" -gt 200 ]; then
+		tail -n 200 "$LOG_FILE" > "$LOG_FILE.tmp.$$" && mv "$LOG_FILE.tmp.$$" "$LOG_FILE"
+		chmod 0600 "$LOG_FILE" 2>/dev/null || true
+	fi
+}
+
+fail() {
+	append_log "ERROR: $*" 2>/dev/null || true
+	printf 'magmucot-threat: %s\n' "$*" >&2
+	exit 1
+}
+
+nvram_get() {
+	"$NVRAM_BIN" get "$1" 2>/dev/null || true
+}
+
+load_config() {
+	CFG_ENABLED=0
+	CFG_SPAMHAUS=1
+	CFG_FIREHOL=0
+	CFG_FEODO=0
+	CFG_URLHAUS=0
+	CFG_IPV6=1
+	CFG_MAXELEM4=16384
+	CFG_MAXELEM6=4096
+	CFG_LOG_DROPS=1
+	[ -r "$CONF_FILE" ] || return 0
+	while IFS= read -r _line; do
+		case "$_line" in
+			enabled=0|enabled=1) CFG_ENABLED=${_line#enabled=} ;;
+			spamhaus_drop=0|spamhaus_drop=1) CFG_SPAMHAUS=${_line#spamhaus_drop=} ;;
+			firehol_l1=0|firehol_l1=1) CFG_FIREHOL=${_line#firehol_l1=} ;;
+			abusech_feodo=0|abusech_feodo=1) CFG_FEODO=${_line#abusech_feodo=} ;;
+			abusech_urlhaus=0|abusech_urlhaus=1) CFG_URLHAUS=${_line#abusech_urlhaus=} ;;
+			ipv6=0|ipv6=1) CFG_IPV6=${_line#ipv6=} ;;
+			log_drops=0|log_drops=1) CFG_LOG_DROPS=${_line#log_drops=} ;;
+			maxelem4=*)
+				_m=${_line#maxelem4=}
+				case "$_m" in ''|*[!0-9]*) ;; *)
+					if [ "$_m" -ge 1024 ] && [ "$_m" -le 262144 ]; then CFG_MAXELEM4=$_m; fi ;;
+				esac
+				;;
+			maxelem6=*)
+				_m=${_line#maxelem6=}
+				case "$_m" in ''|*[!0-9]*) ;; *)
+					if [ "$_m" -ge 256 ] && [ "$_m" -le 65536 ]; then CFG_MAXELEM6=$_m; fi ;;
+				esac
+				;;
+		esac
+	done < "$CONF_FILE"
+}
+
+save_config() {
+	ensure_dirs
+	_tmp="$CONF_FILE.tmp.$$"
+	{
+		printf 'enabled=%s\n' "$CFG_ENABLED"
+		printf 'spamhaus_drop=%s\n' "$CFG_SPAMHAUS"
+		printf 'firehol_l1=%s\n' "$CFG_FIREHOL"
+		printf 'abusech_feodo=%s\n' "$CFG_FEODO"
+		printf 'abusech_urlhaus=%s\n' "$CFG_URLHAUS"
+		printf 'ipv6=%s\n' "$CFG_IPV6"
+		printf 'log_drops=%s\n' "$CFG_LOG_DROPS"
+		printf 'maxelem4=%s\n' "$CFG_MAXELEM4"
+		printf 'maxelem6=%s\n' "$CFG_MAXELEM6"
+	} > "$_tmp"
+	chmod 0600 "$_tmp"
+	mv "$_tmp" "$CONF_FILE"
+}
+
+bool_json() {
+	if [ "$1" = "1" ]; then echo true; else echo false; fi
+}
+
+write_attribution() {
+	_tmp="$ATTR_FILE.tmp.$$"
+	{
+		printf 'Magmucot Threat Guard Blocklist Attributions\n'
+		printf '============================================\n'
+		if [ "$CFG_SPAMHAUS" = "1" ]; then
+			printf 'Spamhaus DROP / DROPv6: The Spamhaus Project (https://www.spamhaus.org/drop/)\n'
+			printf '  Provided free for use with attribution. Do not redistribute without notice.\n'
+		fi
+		if [ "$CFG_FIREHOL" = "1" ]; then
+			printf 'FireHOL Level 1: FireHOL IP Lists (https://iplists.firehol.org/)\n'
+		fi
+		if [ "$CFG_FEODO" = "1" ]; then
+			printf 'Abuse.ch Feodo Tracker: abuse.ch (https://feodotracker.abuse.ch/)\n'
+		fi
+		if [ "$CFG_URLHAUS" = "1" ]; then
+			printf 'Abuse.ch URLhaus: abuse.ch (https://urlhaus.abuse.ch/) - API requires user Auth-Key.\n'
+		fi
+	} > "$_tmp"
+	chmod 0600 "$_tmp"
+	mv "$_tmp" "$ATTR_FILE"
+}
+
+check_url_allowed() {
+	case "$1" in
+		https://*) return 0 ;;
+		http://127.0.0.1:*|http://localhost:*)
+			[ -z "${GATEWAY_INTERFACE:-}" ] && [ "$ALLOW_TEST_HTTP" = "1" ] && return 0
+			return 1
+			;;
+		*) return 1 ;;
+	esac
+}
+
+download_feed() {
+	_url="$1"
+	_out="$2"
+	check_url_allowed "$_url" || { append_log "ERROR: rejected non-HTTPS feed URL: $_url"; return 1; }
+	if [ "$ALLOW_TEST_HTTP" = "1" ] && [ -z "${GATEWAY_INTERFACE:-}" ]; then
+		"$CURL_BIN" -fsSL --connect-timeout 15 --max-time 90 --retry 2 -o "$_out" "$_url"
+	else
+		"$CURL_BIN" -fsSL --proto '=https' --proto-redir '=https' \
+			--connect-timeout 15 --max-time 90 --retry 2 -o "$_out" "$_url"
+	fi
+}
+
+# Exact IPv4 CIDR validation and anti-lockout filtering.
+# Strips RFC1918, CGNAT, loopback, link-local, multicast, 0.0.0.0/8, reserved,
+# overly broad prefixes (< /8), and router lan_ipaddr / wan0_ipaddr.
+filter_v4_cidrs() {
+	_in="$1"
+	_out="$2"
+	_max="$3"
+	_lan_ip=$(nvram_get lan_ipaddr)
+	_wan_ip=$(nvram_get wan0_ipaddr)
+	awk -v lan_ip="$_lan_ip" -v wan_ip="$_wan_ip" '
+	function ipv4_to_num(s,    o, i, v) {
+		if (split(s, o, ".") != 4) return -1
+		v = 0
+		for (i = 1; i <= 4; i++) {
+			if (o[i] !~ /^[0-9]+$/ || length(o[i]) > 3 || o[i] + 0 > 255) return -1
+			v = v * 256 + (o[i] + 0)
+		}
+		return v
+	}
+	function pow2(e,    r, i) {
+		r = 1
+		for (i = 0; i < e; i++) r *= 2
+		return r
+	}
+	function overlaps(s, e, rs, re) {
+		return !(e < rs || s > re)
+	}
+	BEGIN {
+		lan_n = ipv4_to_num(lan_ip)
+		wan_n = ipv4_to_num(wan_ip)
+	}
+	{
+		line = $0
+		sub(/[;#].*$/, "", line)
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+		if (line == "") next
+		if (line !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) next
+		n = split(line, parts, "/")
+		ip_s = parts[1]
+		if (n == 2) {
+			if (length(parts[2]) > 2) next
+			p = parts[2] + 0
+		} else {
+			p = 32
+		}
+		if (p < 8 || p > 32) next
+		ip_n = ipv4_to_num(ip_s)
+		if (ip_n < 0) next
+		span = pow2(32 - p)
+		st = int(ip_n / span) * span
+		en = st + span - 1
+
+		# Protected ranges (anti-lockout)
+		if (overlaps(st, en, 0, 16777215)) next             # 0.0.0.0/8
+		if (overlaps(st, en, 167772160, 184549375)) next    # 10.0.0.0/8
+		if (overlaps(st, en, 1681915904, 1686110207)) next  # 100.64.0.0/10
+		if (overlaps(st, en, 2130706432, 2147483647)) next  # 127.0.0.0/8
+		if (overlaps(st, en, 2851995648, 2852061183)) next  # 169.254.0.0/16
+		if (overlaps(st, en, 2886729728, 2887778303)) next  # 172.16.0.0/12
+		if (overlaps(st, en, 3232235520, 3232301055)) next  # 192.168.0.0/16
+		if (overlaps(st, en, 3758096384, 4026531839)) next  # 224.0.0.0/4
+		if (overlaps(st, en, 4026531840, 4294967295)) next  # 240.0.0.0/4
+		if (lan_n >= 0 && st <= lan_n && lan_n <= en) next
+		if (wan_n >= 0 && st <= wan_n && wan_n <= en) next
+
+		o1 = int(st / 16777216) % 256
+		o2 = int(st / 65536) % 256
+		o3 = int(st / 256) % 256
+		o4 = st % 256
+		printf "%d.%d.%d.%d/%d\n", o1, o2, o3, o4, p
+	}' "$_in" | sort -u | head -n "$_max" > "$_out"
+}
+
+# IPv6 CIDR validation and anti-lockout filtering.
+# Strips ::, ::1, fe80::/10, fc00::/7, ff00::/8, overly broad (< /16),
+# and router lan/wan IPv6 addresses.
+filter_v6_cidrs() {
+	_in="$1"
+	_out="$2"
+	_max="$3"
+	_lan6=$(nvram_get ipv6_rtr_addr)
+	[ -n "$_lan6" ] || _lan6=$(nvram_get lan_ipv6_ipaddr)
+	_wan6=$(nvram_get wan0_ipv6_ipaddr)
+	awk -v lan6="$_lan6" -v wan6="$_wan6" '
+	function hex_val(s,    i, c, v, pos) {
+		v = 0
+		s = tolower(s)
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			pos = index("0123456789abcdef", c)
+			if (pos == 0) return -1
+			v = v * 16 + (pos - 1)
+		}
+		return v
+	}
+	function expand_v6(addr, out,    halves, nh, left, right, nl, nr, missing, i, k, v) {
+		if (addr == "" || addr !~ /^[0-9a-fA-F:]+$/ || index(addr, ":") == 0) return 0
+		if (index(addr, ":::") > 0) return 0
+		nh = split(addr, halves, "::")
+		if (nh > 2) return 0
+		if (nh == 2) {
+			nl = (halves[1] == "") ? 0 : split(halves[1], left, ":")
+			nr = (halves[2] == "") ? 0 : split(halves[2], right, ":")
+			missing = 8 - nl - nr
+			if (missing < 1) return 0
+			k = 0
+			for (i = 1; i <= nl; i++) {
+				if (left[i] !~ /^[0-9a-fA-F]{1,4}$/) return 0
+				v = hex_val(left[i]); if (v < 0) return 0
+				out[++k] = v
+			}
+			for (i = 1; i <= missing; i++) out[++k] = 0
+			for (i = 1; i <= nr; i++) {
+				if (right[i] !~ /^[0-9a-fA-F]{1,4}$/) return 0
+				v = hex_val(right[i]); if (v < 0) return 0
+				out[++k] = v
+			}
+			return (k == 8) ? 1 : 0
+		} else {
+			nl = split(addr, left, ":")
+			if (nl != 8) return 0
+			for (i = 1; i <= 8; i++) {
+				if (left[i] !~ /^[0-9a-fA-F]{1,4}$/) return 0
+				v = hex_val(left[i]); if (v < 0) return 0
+				out[i] = v
+			}
+			return 1
+		}
+	}
+	function pow2(e,    r, i) {
+		r = 1
+		for (i = 0; i < e; i++) r *= 2
+		return r
+	}
+	function prefix_match(a, b, p,    rem, i, div) {
+		rem = p
+		for (i = 1; i <= 8 && rem > 0; i++) {
+			if (rem >= 16) {
+				if (a[i] != b[i]) return 0
+				rem -= 16
+			} else {
+				div = pow2(16 - rem)
+				if (int(a[i] / div) != int(b[i] / div)) return 0
+				rem = 0
+			}
+		}
+		return 1
+	}
+	BEGIN {
+		has_lan6 = expand_v6(lan6, l6)
+		has_wan6 = expand_v6(wan6, w6)
+		zero[1]=0; zero[2]=0; zero[3]=0; zero[4]=0; zero[5]=0; zero[6]=0; zero[7]=0; zero[8]=0
+		loop[1]=0; loop[2]=0; loop[3]=0; loop[4]=0; loop[5]=0; loop[6]=0; loop[7]=0; loop[8]=1
+	}
+	{
+		line = $0
+		sub(/[;#].*$/, "", line)
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+		if (line == "") next
+		if (line !~ /^[0-9a-fA-F:]+(\/[0-9]+)?$/) next
+		n = split(line, parts, "/")
+		addr = parts[1]
+		if (n == 2) {
+			if (length(parts[2]) > 3) next
+			p = parts[2] + 0
+		} else {
+			p = 128
+		}
+		if (p < 16 || p > 128) next
+		if (!expand_v6(addr, h)) next
+
+		# Block ::/128, ::1/128, or any prefix covering them
+		if (prefix_match(h, zero, p)) next
+		if (prefix_match(h, loop, p)) next
+		# Block fe80::/10 (0xfe80..0xfebf)
+		if (h[1] >= 65152 && h[1] <= 65215) next
+		# Block fc00::/7 (0xfc00..0xfdff)
+		if (h[1] >= 64512 && h[1] <= 65023) next
+		# Block ff00::/8 (0xff00..0xffff)
+		if (h[1] >= 65280 && h[1] <= 65535) next
+		# Block router own IPv6 addresses
+		if (has_lan6 && prefix_match(h, l6, p)) next
+		if (has_wan6 && prefix_match(h, w6, p)) next
+
+		printf "%s/%d\n", tolower(addr), p
+	}' "$_in" | sort -u | head -n "$_max" > "$_out"
+}
+
+ipset_ensure_base() {
+	"$IPSET_BIN" create "$SET_T4" hash:net family inet maxelem "$CFG_MAXELEM4" -exist
+	"$IPSET_BIN" create "$SET_A4" hash:net family inet maxelem 4096 -exist
+	"$IPSET_BIN" create "$SET_D4" hash:net family inet maxelem 4096 -exist
+	if [ "$CFG_IPV6" = "1" ]; then
+		"$IPSET_BIN" create "$SET_T6" hash:net family inet6 maxelem "$CFG_MAXELEM6" -exist 2>/dev/null || true
+		"$IPSET_BIN" create "$SET_A6" hash:net family inet6 maxelem 4096 -exist 2>/dev/null || true
+		"$IPSET_BIN" create "$SET_D6" hash:net family inet6 maxelem 4096 -exist 2>/dev/null || true
+	fi
+}
+
+ipset_atomic_load() {
+	_set_name="$1"
+	_family="$2"
+	_maxelem="$3"
+	_file="$4"
+	_tmp_set="${_set_name}_tmp"
+
+	"$IPSET_BIN" create "$_set_name" hash:net family "$_family" maxelem "$_maxelem" -exist
+	"$IPSET_BIN" destroy "$_tmp_set" 2>/dev/null || true
+	{
+		printf 'create %s hash:net family %s maxelem %s\n' "$_tmp_set" "$_family" "$_maxelem"
+		if [ -s "$_file" ]; then
+			awk -v s="$_tmp_set" '{ printf "add %s %s\n", s, $1 }' "$_file"
+		fi
+	} | "$IPSET_BIN" restore -exist || {
+		"$IPSET_BIN" destroy "$_tmp_set" 2>/dev/null || true
+		return 1
+	}
+	if ! "$IPSET_BIN" swap "$_tmp_set" "$_set_name"; then
+		"$IPSET_BIN" destroy "$_tmp_set" 2>/dev/null || true
+		return 1
+	fi
+	"$IPSET_BIN" destroy "$_tmp_set" 2>/dev/null || true
+	return 0
+}
+
+apply_custom_sets() {
+	load_config
+	ipset_ensure_base
+	_tdir="$RUN_DIR/tmp-custom.$$"
+	rm -rf "$_tdir"
+	mkdir -p "$_tdir"
+	for _spec in "allow4:$ALLOW4_FILE:$SET_A4:inet" "deny4:$DENY4_FILE:$SET_D4:inet"; do
+		_src=$(printf '%s' "$_spec" | awk -F: '{print $2}')
+		_set=$(printf '%s' "$_spec" | awk -F: '{print $3}')
+		_fam=$(printf '%s' "$_spec" | awk -F: '{print $4}')
+		_out="$_tdir/$_set.txt"
+		if [ -s "$_src" ]; then
+			filter_v4_cidrs "$_src" "$_out" 4096
+		else
+			: > "$_out"
+		fi
+		ipset_atomic_load "$_set" "$_fam" 4096 "$_out" || append_log "WARN: failed loading $_set"
+	done
+	if [ "$CFG_IPV6" = "1" ]; then
+		for _spec in "allow6:$ALLOW6_FILE:$SET_A6:inet6" "deny6:$DENY6_FILE:$SET_D6:inet6"; do
+			_src=$(printf '%s' "$_spec" | awk -F: '{print $2}')
+			_set=$(printf '%s' "$_spec" | awk -F: '{print $3}')
+			_fam=$(printf '%s' "$_spec" | awk -F: '{print $4}')
+			_out="$_tdir/$_set.txt"
+			if [ -s "$_src" ]; then
+				filter_v6_cidrs "$_src" "$_out" 4096
+			else
+				: > "$_out"
+			fi
+			ipset_atomic_load "$_set" "$_fam" 4096 "$_out" 2>/dev/null || append_log "WARN: failed loading $_set"
+		done
+	fi
+	rm -rf "$_tdir"
+}
+
+remove_fw_rules() {
+	for _c in INPUT FORWARD; do
+		while "$IPTABLES_BIN" -D "$_c" -j "$CHAIN" 2>/dev/null; do :; done
+		while "$IP6TABLES_BIN" -D "$_c" -j "$CHAIN" 2>/dev/null; do :; done
+	done
+	"$IPTABLES_BIN" -F "$CHAIN" 2>/dev/null || true
+	"$IPTABLES_BIN" -X "$CHAIN" 2>/dev/null || true
+	"$IP6TABLES_BIN" -F "$CHAIN" 2>/dev/null || true
+	"$IP6TABLES_BIN" -X "$CHAIN" 2>/dev/null || true
+}
+
+install_fw_rules() {
+	load_config
+	"$IPTABLES_BIN" -N "$CHAIN" 2>/dev/null || true
+	"$IPTABLES_BIN" -F "$CHAIN"
+	"$IPTABLES_BIN" -A "$CHAIN" -i lo -j RETURN
+	"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_A4" src -j RETURN
+	"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_A4" dst -j RETURN
+	if [ "$CFG_LOG_DROPS" = "1" ]; then
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D4" src -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_DENY: "
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D4" src -j DROP
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D4" dst -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_DENY: "
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D4" dst -j DROP
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T4" src -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_THREAT: "
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T4" src -j DROP
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T4" dst -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_THREAT: "
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T4" dst -j DROP
+	else
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D4" src -j DROP
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D4" dst -j DROP
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T4" src -j DROP
+		"$IPTABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T4" dst -j DROP
+	fi
+	for _c in INPUT FORWARD; do
+		while "$IPTABLES_BIN" -D "$_c" -j "$CHAIN" 2>/dev/null; do :; done
+		"$IPTABLES_BIN" -I "$_c" 1 -j "$CHAIN"
+	done
+
+	if [ "$CFG_IPV6" = "1" ] && command -v "$IP6TABLES_BIN" >/dev/null 2>&1; then
+		if "$IP6TABLES_BIN" -N "$CHAIN" 2>/dev/null || "$IP6TABLES_BIN" -F "$CHAIN" 2>/dev/null; then
+			"$IP6TABLES_BIN" -F "$CHAIN"
+			"$IP6TABLES_BIN" -A "$CHAIN" -i lo -j RETURN
+			"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_A6" src -j RETURN
+			"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_A6" dst -j RETURN
+			if [ "$CFG_LOG_DROPS" = "1" ]; then
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D6" src -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_DENY6: "
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D6" src -j DROP
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D6" dst -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_DENY6: "
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D6" dst -j DROP
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T6" src -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_THREAT6: "
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T6" src -j DROP
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T6" dst -m limit --limit 6/min --limit-burst 6 -j LOG --log-prefix "MAGMUCOT_THREAT6: "
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T6" dst -j DROP
+			else
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D6" src -j DROP
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_D6" dst -j DROP
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T6" src -j DROP
+				"$IP6TABLES_BIN" -A "$CHAIN" -m set --match-set "$SET_T6" dst -j DROP
+			fi
+			for _c in INPUT FORWARD; do
+				while "$IP6TABLES_BIN" -D "$_c" -j "$CHAIN" 2>/dev/null; do :; done
+				"$IP6TABLES_BIN" -I "$_c" 1 -j "$CHAIN"
+			done
+		fi
+	fi
+}
+
+count_lines() {
+	if [ -s "$1" ]; then
+		wc -l < "$1" | awk '{print $1+0}'
+	else
+		echo 0
+	fi
+}
+
+read_good_list() {
+	_gz="$1"
+	_leg="$2"
+	if [ -s "$_gz" ]; then
+		gzip -dc "$_gz" 2>/dev/null || true
+	elif [ -s "$_leg" ]; then
+		cat "$_leg"
+	fi
+}
+
+count_good_lines() {
+	read_good_list "$1" "$2" | awk 'NF{c++} END{print c+0}'
+}
+
+save_good_list() {
+	_src="$1"
+	_gz="$2"
+	_leg="$3"
+	_tmp="${_gz}.tmp.$$"
+	gzip -9c "$_src" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+	chmod 0600 "$_tmp"
+	mv "$_tmp" "$_gz"
+	rm -f "$_leg" 2>/dev/null || true
+}
+
+write_status() {
+	_last_upd="$1"
+	_c4=$(count_good_lines "$GOOD4_FILE" "$LEGACY_GOOD4_FILE")
+	_c6=$(count_good_lines "$GOOD6_FILE" "$LEGACY_GOOD6_FILE")
+	_note="${2:-}"
+	_tmp="$STATUS_FILE.tmp.$$"
+	{
+		printf 'last_update=%s\n' "$_last_upd"
+		printf 'entries_v4=%s\n' "$_c4"
+		printf 'entries_v6=%s\n' "$_c6"
+		printf 'note=%s\n' "$_note"
+	} > "$_tmp"
+	chmod 0600 "$_tmp"
+	mv "$_tmp" "$STATUS_FILE"
+}
+
+cmd_update() {
+	ensure_dirs
+	load_config
+	write_attribution
+	ipset_ensure_base
+	_tdir="$RUN_DIR/tmp-upd.$$"
+	rm -rf "$_tdir"
+	mkdir -p "$_tdir"
+	trap 'rm -rf "$_tdir"' EXIT
+
+	_raw4="$_tdir/raw4.txt"
+	_raw6="$_tdir/raw6.txt"
+	: > "$_raw4"
+	: > "$_raw6"
+	_any_fail=0
+	_note=
+	_spamhaus_ok=0
+
+	if [ "$CFG_SPAMHAUS" = "1" ]; then
+		if download_feed "$URL_SPAMHAUS_V4" "$_tdir/sh4.txt"; then
+			cat "$_tdir/sh4.txt" >> "$_raw4"
+			_spamhaus_ok=1
+		else
+			append_log "WARN: failed downloading Spamhaus DROP v4"
+			_any_fail=1
+		fi
+		if [ "$CFG_IPV6" = "1" ]; then
+			if download_feed "$URL_SPAMHAUS_V6" "$_tdir/sh6.txt"; then
+				cat "$_tdir/sh6.txt" >> "$_raw6"
+			else
+				append_log "WARN: failed downloading Spamhaus DROP v6"
+				_any_fail=1
+			fi
+		fi
+	fi
+
+	if [ "$CFG_FIREHOL" = "1" ]; then
+		if download_feed "$URL_FIREHOL_L1" "$_tdir/fh4.txt"; then
+			cat "$_tdir/fh4.txt" >> "$_raw4"
+		else
+			append_log "WARN: failed downloading FireHOL Level 1"
+			_any_fail=1
+		fi
+	fi
+
+	if [ "$CFG_FEODO" = "1" ]; then
+		if download_feed "$URL_FEODO" "$_tdir/feodo4.txt"; then
+			cat "$_tdir/feodo4.txt" >> "$_raw4"
+		else
+			append_log "WARN: failed downloading Abuse.ch Feodo Tracker"
+			_any_fail=1
+		fi
+	fi
+
+	if [ "$CFG_URLHAUS" = "1" ]; then
+		if [ -s "$URLHAUS_KEY_FILE" ] && [ -n "$URL_URLHAUS" ]; then
+			# Pass Auth-Key via curl stdin header config, never argv.
+			if check_url_allowed "$URL_URLHAUS"; then
+				_ukey=$(tr -d '\r\n"\\' < "$URLHAUS_KEY_FILE")
+				_hdr=$(printf 'header = "Auth-Key: %s"\n' "$_ukey")
+				if printf '%s\n' "$_hdr" | "$CURL_BIN" -fsSL --connect-timeout 15 --max-time 90 -K - -o "$_tdir/uh4.txt" "$URL_URLHAUS"; then
+					cat "$_tdir/uh4.txt" >> "$_raw4"
+				else
+					append_log "WARN: URLhaus download failed"
+					_any_fail=1
+				fi
+			else
+				append_log "WARN: URLhaus URL rejected (must be HTTPS)"
+				_any_fail=1
+			fi
+		else
+			_note="abusech_urlhaus requires Auth-Key in threat/urlhaus.key"
+			append_log "INFO: $_note"
+		fi
+	fi
+
+	filter_v4_cidrs "$_raw4" "$_tdir/clean4.txt" "$CFG_MAXELEM4"
+	_n4=$(count_lines "$_tdir/clean4.txt")
+
+	_min_v4=1
+	if [ "$CFG_SPAMHAUS" = "1" ]; then _min_v4=5; fi
+	if [ "$CFG_SPAMHAUS" = "0" ] && [ "$CFG_FIREHOL" = "0" ] && [ "$CFG_FEODO" = "0" ] && [ "$CFG_URLHAUS" = "0" ]; then
+		_min_v4=0
+	fi
+
+	if [ "$_n4" -lt "$_min_v4" ]; then
+		append_log "ERROR: IPv4 feed validation failed (got $_n4 valid entries, need >= $_min_v4); preserving active set"
+		if [ -s "$GOOD4_FILE" ] || [ -s "$LEGACY_GOOD4_FILE" ]; then
+			read_good_list "$GOOD4_FILE" "$LEGACY_GOOD4_FILE" > "$_tdir/restore4.txt"
+			if [ -s "$_tdir/restore4.txt" ]; then
+				ipset_atomic_load "$SET_T4" inet "$CFG_MAXELEM4" "$_tdir/restore4.txt" || true
+			fi
+		fi
+		printf '%s\n' "Feed update failed validation ($_n4 entries); previous blocklist kept" > "$ERR_FILE"
+		printf '{"ok":false,"error":"feed validation failed (%s entries); previous list preserved","entries_v4":%s}\n' \
+			"$_n4" "$(count_good_lines "$GOOD4_FILE" "$LEGACY_GOOD4_FILE")"
+		return 1
+	fi
+
+	if ! ipset_atomic_load "$SET_T4" inet "$CFG_MAXELEM4" "$_tdir/clean4.txt"; then
+		append_log "ERROR: atomic swap failed for $SET_T4; keeping existing set"
+		printf '%s\n' "ipset swap failed for IPv4" > "$ERR_FILE"
+		printf '{"ok":false,"error":"ipset swap failed for IPv4"}\n'
+		return 1
+	fi
+	save_good_list "$_tdir/clean4.txt" "$GOOD4_FILE" "$LEGACY_GOOD4_FILE" || append_log "WARN: failed saving compressed $GOOD4_FILE"
+
+	_n6=0
+	if [ "$CFG_IPV6" = "1" ]; then
+		filter_v6_cidrs "$_raw6" "$_tdir/clean6.txt" "$CFG_MAXELEM6"
+		_n6=$(count_lines "$_tdir/clean6.txt")
+		if [ "$_n6" -gt 0 ]; then
+			if ipset_atomic_load "$SET_T6" inet6 "$CFG_MAXELEM6" "$_tdir/clean6.txt" 2>/dev/null; then
+				save_good_list "$_tdir/clean6.txt" "$GOOD6_FILE" "$LEGACY_GOOD6_FILE" || append_log "WARN: failed saving compressed $GOOD6_FILE"
+			else
+				append_log "WARN: atomic swap failed for $SET_T6; preserving existing IPv6 set"
+				if [ -s "$GOOD6_FILE" ] || [ -s "$LEGACY_GOOD6_FILE" ]; then
+					read_good_list "$GOOD6_FILE" "$LEGACY_GOOD6_FILE" > "$_tdir/restore6.txt"
+					if [ -s "$_tdir/restore6.txt" ]; then
+						ipset_atomic_load "$SET_T6" inet6 "$CFG_MAXELEM6" "$_tdir/restore6.txt" 2>/dev/null || true
+					fi
+				fi
+				_n6=$(count_good_lines "$GOOD6_FILE" "$LEGACY_GOOD6_FILE")
+			fi
+		fi
+	fi
+
+	_now=$(date +%s)
+	write_status "$_now" "$_note"
+	rm -f "$ERR_FILE" 2>/dev/null || true
+	append_log "INFO: updated blocklists (v4=$_n4, v6=$_n6, partial_fail=$_any_fail)"
+	printf '{"ok":true,"entries_v4":%s,"entries_v6":%s,"partial_failure":%s,"note":"%s"}\n' \
+		"$_n4" "$_n6" "$(bool_json "$_any_fail")" "$(json_esc "$_note")"
+}
+
+cmd_start() {
+	ensure_dirs
+	load_config
+	ipset_ensure_base
+	apply_custom_sets
+	_sdir="$RUN_DIR/tmp-start.$$"
+	rm -rf "$_sdir"
+	mkdir -p "$_sdir"
+	if [ -s "$GOOD4_FILE" ] || [ -s "$LEGACY_GOOD4_FILE" ]; then
+		read_good_list "$GOOD4_FILE" "$LEGACY_GOOD4_FILE" > "$_sdir/g4.txt"
+		if [ -s "$_sdir/g4.txt" ]; then
+			ipset_atomic_load "$SET_T4" inet "$CFG_MAXELEM4" "$_sdir/g4.txt" || append_log "WARN: failed restoring $SET_T4"
+		fi
+	fi
+	if [ "$CFG_IPV6" = "1" ] && { [ -s "$GOOD6_FILE" ] || [ -s "$LEGACY_GOOD6_FILE" ]; }; then
+		read_good_list "$GOOD6_FILE" "$LEGACY_GOOD6_FILE" > "$_sdir/g6.txt"
+		if [ -s "$_sdir/g6.txt" ]; then
+			ipset_atomic_load "$SET_T6" inet6 "$CFG_MAXELEM6" "$_sdir/g6.txt" 2>/dev/null || true
+		fi
+	fi
+	rm -rf "$_sdir"
+	install_fw_rules
+	: > "$ACTIVE_FLAG"
+	append_log "INFO: Threat Guard rules activated"
+}
+
+cmd_stop() {
+	ensure_dirs
+	remove_fw_rules
+	rm -f "$ACTIVE_FLAG"
+	append_log "INFO: Threat Guard rules removed"
+}
+
+cmd_status_json() {
+	ensure_dirs
+	load_config
+	if [ -f "$ACTIVE_FLAG" ]; then _act=true; else _act=false; fi
+	_last=0
+	_note=
+	if [ -r "$STATUS_FILE" ]; then
+		while IFS= read -r _line; do
+			case "$_line" in
+				last_update=*) _last=${_line#last_update=} ;;
+				note=*) _note=${_line#note=} ;;
+			esac
+		done < "$STATUS_FILE"
+	fi
+	_c4=$(count_good_lines "$GOOD4_FILE" "$LEGACY_GOOD4_FILE")
+	_c6=$(count_good_lines "$GOOD6_FILE" "$LEGACY_GOOD6_FILE")
+	_a4=$(count_lines "$ALLOW4_FILE")
+	_a6=$(count_lines "$ALLOW6_FILE")
+	_d4=$(count_lines "$DENY4_FILE")
+	_d6=$(count_lines "$DENY6_FILE")
+	_err=
+	if [ -r "$ERR_FILE" ]; then _err=$(cat "$ERR_FILE"); fi
+	printf '{"ok":true,"enabled":%s,"active":%s,"entries_v4":%s,"entries_v6":%s,"allow_v4":%s,"allow_v6":%s,"deny_v4":%s,"deny_v6":%s,"last_update":%s,"note":"%s","error":"%s"}\n' \
+		"$(bool_json "$CFG_ENABLED")" "$_act" "$_c4" "$_c6" "$_a4" "$_a6" "$_d4" "$_d6" \
+		"${_last:-0}" "$(json_esc "$_note")" "$(json_esc "$_err")"
+}
+
+cmd_get_config() {
+	ensure_dirs
+	load_config
+	if [ -s "$URLHAUS_KEY_FILE" ]; then _uh_key=true; else _uh_key=false; fi
+	printf '{"ok":true,"enabled":%s,"spamhaus_drop":%s,"firehol_l1":%s,"abusech_feodo":%s,"abusech_urlhaus":%s,"urlhaus_key_set":%s,"ipv6":%s,"log_drops":%s,"maxelem4":%s,"maxelem6":%s}\n' \
+		"$(bool_json "$CFG_ENABLED")" "$(bool_json "$CFG_SPAMHAUS")" "$(bool_json "$CFG_FIREHOL")" \
+		"$(bool_json "$CFG_FEODO")" "$(bool_json "$CFG_URLHAUS")" "$_uh_key" \
+		"$(bool_json "$CFG_IPV6")" "$(bool_json "$CFG_LOG_DROPS")" "$CFG_MAXELEM4" "$CFG_MAXELEM6"
+}
+
+apply_kv() {
+	_kv="$1"
+	case "$_kv" in
+		*=*) _k=${_kv%%=*}; _v=${_kv#*=} ;;
+		*) fail "invalid parameter (expected key=value)" ;;
+	esac
+	_v=$(printf '%s' "$_v" | tr -d '\r')
+	case "$_k" in
+		enabled) case "$_v" in 0|1) CFG_ENABLED=$_v ;; *) fail "invalid enabled" ;; esac ;;
+		spamhaus_drop) case "$_v" in 0|1) CFG_SPAMHAUS=$_v ;; *) fail "invalid spamhaus_drop" ;; esac ;;
+		firehol_l1) case "$_v" in 0|1) CFG_FIREHOL=$_v ;; *) fail "invalid firehol_l1" ;; esac ;;
+		abusech_feodo) case "$_v" in 0|1) CFG_FEODO=$_v ;; *) fail "invalid abusech_feodo" ;; esac ;;
+		abusech_urlhaus) case "$_v" in 0|1) CFG_URLHAUS=$_v ;; *) fail "invalid abusech_urlhaus" ;; esac ;;
+		ipv6) case "$_v" in 0|1) CFG_IPV6=$_v ;; *) fail "invalid ipv6" ;; esac ;;
+		log_drops) case "$_v" in 0|1) CFG_LOG_DROPS=$_v ;; *) fail "invalid log_drops" ;; esac ;;
+		maxelem4)
+			case "$_v" in ''|*[!0-9]*) fail "invalid maxelem4" ;; esac
+			[ "$_v" -ge 1024 ] && [ "$_v" -le 262144 ] || fail "maxelem4 out of range"
+			CFG_MAXELEM4=$_v
+			;;
+		maxelem6)
+			case "$_v" in ''|*[!0-9]*) fail "invalid maxelem6" ;; esac
+			[ "$_v" -ge 256 ] && [ "$_v" -le 65536 ] || fail "maxelem6 out of range"
+			CFG_MAXELEM6=$_v
+			;;
+		*) fail "unknown config key: $_k" ;;
+	esac
+}
+
+cmd_set_config() {
+	ensure_dirs
+	load_config
+	if [ "$#" -gt 0 ]; then
+		for _arg in "$@"; do apply_kv "$_arg"; done
+	else
+		while IFS= read -r _line; do
+			[ -n "$_line" ] || continue
+			apply_kv "$_line"
+		done
+	fi
+	save_config
+	write_attribution
+	if [ -f "$ACTIVE_FLAG" ]; then
+		install_fw_rules
+	fi
+	printf '{"ok":true}\n'
+}
+
+cmd_set_lists() {
+	ensure_dirs
+	load_config
+	_mode="${1:-}"
+	_tdir="$RUN_DIR/tmp-lists.$$"
+	rm -rf "$_tdir"
+	mkdir -p "$_tdir"
+	trap 'rm -rf "$_tdir"' EXIT
+	: > "$_tdir/in_a4"
+	: > "$_tdir/in_a6"
+	: > "$_tdir/in_d4"
+	: > "$_tdir/in_d6"
+	_has_a4=0; _has_a6=0; _has_d4=0; _has_d6=0
+	_raw_cnt=0
+
+	if [ -n "$_mode" ]; then
+		case "$_mode" in
+			allow4) _dst="$_tdir/in_a4"; _has_a4=1 ;;
+			allow6) _dst="$_tdir/in_a6"; _has_a6=1 ;;
+			deny4) _dst="$_tdir/in_d4"; _has_d4=1 ;;
+			deny6) _dst="$_tdir/in_d6"; _has_d6=1 ;;
+			*) fail "invalid list name: $_mode (allow4|allow6|deny4|deny6)" ;;
+		esac
+		while IFS= read -r _line; do
+			_clean=$(printf '%s' "$_line" | sed 's/[;#].*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+			[ -n "$_clean" ] || continue
+			printf '%s\n' "$_clean" >> "$_dst"
+			_raw_cnt=$((_raw_cnt + 1))
+		done
+	else
+		while IFS= read -r _line; do
+			case "$_line" in
+				allow4:*) printf '%s\n' "${_line#allow4:}" >> "$_tdir/in_a4"; _has_a4=1; _raw_cnt=$((_raw_cnt + 1)) ;;
+				allow6:*) printf '%s\n' "${_line#allow6:}" >> "$_tdir/in_a6"; _has_a6=1; _raw_cnt=$((_raw_cnt + 1)) ;;
+				deny4:*) printf '%s\n' "${_line#deny4:}" >> "$_tdir/in_d4"; _has_d4=1; _raw_cnt=$((_raw_cnt + 1)) ;;
+				deny6:*) printf '%s\n' "${_line#deny6:}" >> "$_tdir/in_d6"; _has_d6=1; _raw_cnt=$((_raw_cnt + 1)) ;;
+				''|\#*) ;;
+				*) fail "invalid list line prefix (expected allow4:|allow6:|deny4:|deny6:)" ;;
+			esac
+		done
+	fi
+
+	_acc=0
+	if [ "$_has_a4" = "1" ]; then
+		filter_v4_cidrs "$_tdir/in_a4" "$_tdir/out_a4" 4096
+		chmod 0600 "$_tdir/out_a4"
+		mv "$_tdir/out_a4" "$ALLOW4_FILE"
+		_acc=$((_acc + $(count_lines "$ALLOW4_FILE")))
+	fi
+	if [ "$_has_d4" = "1" ]; then
+		filter_v4_cidrs "$_tdir/in_d4" "$_tdir/out_d4" 4096
+		chmod 0600 "$_tdir/out_d4"
+		mv "$_tdir/out_d4" "$DENY4_FILE"
+		_acc=$((_acc + $(count_lines "$DENY4_FILE")))
+	fi
+	if [ "$_has_a6" = "1" ]; then
+		filter_v6_cidrs "$_tdir/in_a6" "$_tdir/out_a6" 4096
+		chmod 0600 "$_tdir/out_a6"
+		mv "$_tdir/out_a6" "$ALLOW6_FILE"
+		_acc=$((_acc + $(count_lines "$ALLOW6_FILE")))
+	fi
+	if [ "$_has_d6" = "1" ]; then
+		filter_v6_cidrs "$_tdir/in_d6" "$_tdir/out_d6" 4096
+		chmod 0600 "$_tdir/out_d6"
+		mv "$_tdir/out_d6" "$DENY6_FILE"
+		_acc=$((_acc + $(count_lines "$DENY6_FILE")))
+	fi
+	if [ -f "$ACTIVE_FLAG" ]; then
+		apply_custom_sets
+	fi
+	append_log "INFO: updated custom lists (accepted=$_acc, submitted=$_raw_cnt)"
+	printf '{"ok":true,"accepted":%s,"submitted":%s}\n' "$_acc" "$_raw_cnt"
+}
+
+cmd_logs() {
+	_lines="${1:-100}"
+	case "$_lines" in ''|*[!0-9]*) _lines=100 ;; esac
+	if [ "$_lines" -lt 1 ]; then _lines=1; fi
+	if [ "$_lines" -gt 200 ]; then _lines=200; fi
+	if [ -r "$LOG_FILE" ]; then
+		tail -n "$_lines" "$LOG_FILE"
+	fi
+}
+
+cmd=${1:-status-json}
+if [ "$#" -gt 0 ]; then shift; fi
+
+case "$cmd" in
+	status-json) cmd_status_json; exit 0 ;;
+	get-config) cmd_get_config; exit 0 ;;
+	logs) cmd_logs "${1:-100}"; exit 0 ;;
+esac
+
+ensure_dirs
+exec 9>"$LOCK_FILE"
+flock -x 9
+
+case "$cmd" in
+	enable)
+		load_config
+		CFG_ENABLED=1
+		save_config
+		cmd_start
+		cmd_status_json
+		;;
+	disable)
+		load_config
+		CFG_ENABLED=0
+		save_config
+		cmd_stop
+		cmd_status_json
+		;;
+	start)
+		cmd_start
+		cmd_status_json
+		;;
+	stop)
+		cmd_stop
+		cmd_status_json
+		;;
+	update)
+		cmd_update
+		;;
+	set-config)
+		cmd_set_config "$@"
+		;;
+	set-lists)
+		cmd_set_lists "${1:-}"
+		;;
+	*)
+		fail "usage: status-json | enable | disable | start | stop | update | get-config | set-config [k=v...] | set-lists [allow4|allow6|deny4|deny6] | logs [lines]"
+		;;
+esac

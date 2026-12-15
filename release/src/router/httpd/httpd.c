@@ -806,6 +806,11 @@ send_token_headers( int status, char* title, char* extra_header, char* mime_type
 ** a prebuilt object and does not list them, so check these as well. */
 static struct mime_referer merlin_mime_referers[] = {
 	{ "jffsupload.cgi*", CHECK_REFERER },
+#ifdef RTBE58U
+	{ "magmucot_api.cgi*", CHECK_REFERER },
+	{ "magmucot_speed.cgi*", CHECK_REFERER },
+	{ "magmucot_upload.cgi*", CHECK_REFERER },
+#endif
 	{ NULL, 0 }
 };
 

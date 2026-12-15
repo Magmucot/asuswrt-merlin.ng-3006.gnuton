@@ -1,0 +1,846 @@
+#!/bin/sh
+# Magmucot speedtest orchestration (librespeed-cli + built-in iperf3).
+# Zero flash spam: history lives on USB when mounted, else tmpfs.
+set -eu
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+CFG_DIR=${MAGMUCOT_CFG_DIR:-/jffs/configs/magmucot}
+RUN_DIR=${MAGMUCOT_RUN_DIR:-/var/run/magmucot}
+LOCK_FILE="$RUN_DIR/speedtest.lock"
+HIST_LOCK="$RUN_DIR/speedtest-hist.lock"
+PID_FILE="$RUN_DIR/speedtest.pid"
+CHILD_PID_FILE="$RUN_DIR/speedtest-child.pid"
+MODE_FILE="$RUN_DIR/speedtest.mode"
+ERR_FILE="$RUN_DIR/speedtest.err"
+SERVERS_CACHE="$RUN_DIR/librespeed-servers.json"
+SERVERS_TTL=3600
+IPERF_PID_FILE="$RUN_DIR/iperf3-server.pid"
+IPERF_PORT_FILE="$RUN_DIR/iperf3-server.port"
+IPERF_TIMER_PID_FILE="$RUN_DIR/iperf3-timer.pid"
+IPERF_LOG="$RUN_DIR/iperf3-server.log"
+MAX_HISTORY=20
+MAX_LOG_LINES=200
+
+trim_file() {
+	tf_file=$1
+	tf_max=$2
+	[ -f "$tf_file" ] || return 0
+	tail -n "$tf_max" "$tf_file" > "$tf_file.tmp.$$" 2>/dev/null || return 0
+	mv -f "$tf_file.tmp.$$" "$tf_file"
+}
+
+fail() {
+	printf 'magmucot-speedtest: %s\n' "$*" >&2
+	exit 1
+}
+
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN {
+		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
+		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+	}
+	{
+		if (NR > 1) printf "\\n"
+		line = $0
+		gsub(/\\/, "\\\\", line)
+		gsub(/"/, "\\\"", line)
+		if (line ~ /[\001-\037]/) {
+			out = ""
+			len = length(line)
+			for (i = 1; i <= len; i++) {
+				c = substr(line, i, 1)
+				if (c in ctrl) out = out ctrl[c]
+				else out = out c
+			}
+			line = out
+		}
+		printf "%s", line
+	}'
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+strip_lz() {
+	v=${1:-0}
+	while [ "${v#0}" != "$v" ] && [ "$v" != "0" ]; do
+		v=${v#0}
+	done
+	printf '%s' "${v:-0}"
+}
+
+is_num() {
+	case "${1:-}" in
+		''|*[!0-9.]*|.*|*.|*.*.*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+is_ipv4() {
+	printf '%s\n' "${1:-}" | awk -F. '
+		NF != 4 || NR != 1 || $1 == 0 || $1 >= 224 { exit 1 }
+		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1 }'
+}
+
+is_rfc1918() {
+	printf '%s\n' "${1:-}" | awk -F. '
+		NF != 4 || NR != 1 { exit 1 }
+		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1 }
+		$1 == 10 { exit 0 }
+		$1 == 172 && $2 >= 16 && $2 <= 31 { exit 0 }
+		$1 == 192 && $2 == 168 { exit 0 }
+		{ exit 1 }'
+}
+
+is_safe_url() {
+	u=${1:-}
+	case "$u" in
+		http://?*|https://?*) ;;
+		*) return 1 ;;
+	esac
+	case "$u" in
+		*[[:space:]]*|*[[:cntrl:]]*|*\"*|*\'*|*\`*|*\$*|*\;*|*\|*|*\&*|*\<*|*\>*|*\\*|*\(*|*\)*) return 1 ;;
+	esac
+	return 0
+}
+
+detect_usb_root() {
+	if [ -n "${MAGMUCOT_USB_ROOT:-}" ]; then
+		case "$MAGMUCOT_USB_ROOT" in
+			*[[:cntrl:]]*|*/../*|*/..) printf '%s' ""; return 0 ;;
+		esac
+		if [ -d "$MAGMUCOT_USB_ROOT" ]; then
+			printf '%s' "$MAGMUCOT_USB_ROOT"
+		fi
+		return 0
+	fi
+	[ -r /proc/mounts ] || return 0
+	awk '
+	{
+		mp = $2
+		gsub(/\\040/, " ", mp)
+		if (mp ~ /^\/tmp\/mnt\/[^\/]+$/ && $4 ~ /(^|,)rw(,|$)/) {
+			print mp
+		}
+	}' /proc/mounts | while IFS= read -r mp; do
+		if [ -d "$mp/magmucot" ]; then
+			printf '%s' "$mp"
+			return 0
+		fi
+	done | {
+		IFS= read -r found || true
+		if [ -n "${found:-}" ]; then
+			printf '%s' "$found"
+		else
+			awk '
+			{
+				mp = $2
+				gsub(/\\040/, " ", mp)
+				if (mp ~ /^\/tmp\/mnt\/[^\/]+$/ && $4 ~ /(^|,)rw(,|$)/) {
+					print mp
+					exit
+				}
+			}' /proc/mounts
+		fi
+	}
+}
+
+get_lan_ip() {
+	ip=$(nvram get lan_ipaddr 2>/dev/null || true)
+	if [ -n "$ip" ] && is_ipv4 "$ip"; then
+		printf '%s' "$ip"
+	fi
+}
+
+get_wan_if() {
+	wif=$(nvram get wan0_ifname 2>/dev/null || true)
+	case "$wif" in
+		''|*[!A-Za-z0-9_.-]*) wif="" ;;
+	esac
+	printf '%s' "$wif"
+}
+
+find_librespeed() {
+	usb=$(detect_usb_root)
+	if [ -n "$usb" ] && [ -x "$usb/magmucot/pkg/librespeed/librespeed-cli" ]; then
+		printf '%s' "$usb/magmucot/pkg/librespeed/librespeed-cli"
+		return 0
+	fi
+	if [ -x /opt/bin/librespeed-cli ]; then
+		printf '%s' /opt/bin/librespeed-cli
+		return 0
+	fi
+	return 1
+}
+
+find_iperf3() {
+	for cand in /usr/sbin/iperf3 /usr/bin/iperf3 /opt/bin/iperf3; do
+		if [ -x "$cand" ]; then
+			printf '%s' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+history_file() {
+	usb=$(detect_usb_root)
+	if [ -n "$usb" ] && [ -d "$usb" ]; then
+		hdir="$usb/magmucot/data"
+		mkdir -p "$hdir" 2>/dev/null || {
+			printf '%s' "$RUN_DIR/speedtest-history.json"
+			return 0
+		}
+		printf '%s' "$hdir/speedtest-history.json"
+	else
+		printf '%s' "$RUN_DIR/speedtest-history.json"
+	fi
+}
+
+history_read() {
+	hf=$(history_file)
+	if [ -s "$hf" ]; then
+		cat "$hf"
+	else
+		printf '[]'
+	fi
+}
+
+history_append() {
+	h_mode=$1
+	h_srv=$2
+	h_dl=$3
+	h_ul=$4
+	h_ping=$5
+	h_jit=$6
+	h_bytes=$7
+	h_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+	h_srv_esc=$(json_esc "$h_srv")
+	h_mode_esc=$(json_esc "$h_mode")
+	entry=$(printf '{"timestamp":"%s","mode":"%s","server":"%s","download_mbps":%s,"upload_mbps":%s,"ping_ms":%s,"jitter_ms":%s,"bytes":%s}' \
+		"$h_ts" "$h_mode_esc" "$h_srv_esc" "$h_dl" "$h_ul" "$h_ping" "$h_jit" "$h_bytes")
+
+	hf=$(history_file)
+	(
+		exec 8>"$HIST_LOCK"
+		flock -x 8
+		tmp_list="$RUN_DIR/hist-lines.$$"
+		tmp_out="$hf.tmp.$$"
+		: > "$tmp_list"
+		if [ -s "$hf" ]; then
+			awk '{
+				line = $0
+				sub(/^[[:space:]]+/, "", line)
+				sub(/[[:space:]]*,[[:space:]]*$/, "", line)
+				if (line ~ /^\{.*\}$/) print line
+			}' "$hf" >> "$tmp_list" || true
+		fi
+		printf '%s\n' "$entry" >> "$tmp_list"
+		tail -n "$MAX_HISTORY" "$tmp_list" | awk '
+			BEGIN { print "[" }
+			{
+				if (NR > 1) printf ",\n"
+				printf "  %s", $0
+			}
+			END { if (NR > 0) print ""; print "]" }
+		' > "$tmp_out"
+		rm -f "$tmp_list"
+		mv -f "$tmp_out" "$hf"
+	)
+	printf '%s\n' "$entry"
+}
+
+set_last_error() {
+	printf '%s\n' "${1:-}" > "$ERR_FILE.tmp.$$"
+	mv -f "$ERR_FILE.tmp.$$" "$ERR_FILE"
+}
+
+get_last_error() {
+	if [ -s "$ERR_FILE" ]; then
+		head -n 1 "$ERR_FILE"
+	fi
+}
+
+pid_alive_match() {
+	pm_pid=${1:-}
+	pm_pat=${2:-}
+	is_uint "$pm_pid" || return 1
+	[ -d "/proc/$pm_pid" ] || return 1
+	if [ -r "/proc/$pm_pid/cmdline" ]; then
+		pm_cmd=$(tr '\000' ' ' < "/proc/$pm_pid/cmdline" 2>/dev/null || true)
+		case "$pm_cmd" in
+			*"$pm_pat"*) return 0 ;;
+		esac
+	fi
+	pm_exe=$(readlink "/proc/$pm_pid/exe" 2>/dev/null || true)
+	case "$pm_exe" in
+		*"$pm_pat"*) return 0 ;;
+	esac
+	return 1
+}
+
+test_running() {
+	[ -s "$PID_FILE" ] || return 1
+	read -r t_pid < "$PID_FILE" || return 1
+	if pid_alive_match "$t_pid" "magmucot-speedtest" || pid_alive_match "$t_pid" "librespeed-cli" || pid_alive_match "$t_pid" "iperf3"; then
+		return 0
+	fi
+	return 1
+}
+
+iperf_server_running() {
+	[ -s "$IPERF_PID_FILE" ] || return 1
+	read -r s_pid < "$IPERF_PID_FILE" || return 1
+	pid_alive_match "$s_pid" "iperf3"
+}
+
+file_mtime() {
+	fm_f=$1
+	if m=$(stat -c %Y "$fm_f" 2>/dev/null); then
+		is_uint "$m" && { printf '%s' "$m"; return 0; }
+	fi
+	if m=$(date -r "$fm_f" +%s 2>/dev/null); then
+		is_uint "$m" && { printf '%s' "$m"; return 0; }
+	fi
+	printf '0'
+}
+
+read_iface_total_bytes() {
+	ri_if=${1:-}
+	[ -n "$ri_if" ] || { printf '0'; return 0; }
+	[ -r /proc/net/dev ] || { printf '0'; return 0; }
+	awk -v dev="$ri_if" '
+		$1 == dev":" { print $2 + $10; found=1; exit }
+		END { if (!found) print 0 }
+	' /proc/net/dev
+}
+
+parse_librespeed_json() {
+	pj_file=$1
+	awk '
+	BEGIN { buf = "" }
+	{ buf = buf " " $0 }
+	END {
+		dl = 0; ul = 0; ping = 0; jit = 0; bytes = 0; srv = "auto"
+		if (match(buf, /"download"[[:space:]]*:[[:space:]]*[0-9]+(\.[0-9]+)?/)) {
+			s = substr(buf, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); dl = s
+		}
+		if (match(buf, /"upload"[[:space:]]*:[[:space:]]*[0-9]+(\.[0-9]+)?/)) {
+			s = substr(buf, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); ul = s
+		}
+		if (match(buf, /"ping"[[:space:]]*:[[:space:]]*[0-9]+(\.[0-9]+)?/)) {
+			s = substr(buf, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); ping = s
+		}
+		if (match(buf, /"jitter"[[:space:]]*:[[:space:]]*[0-9]+(\.[0-9]+)?/)) {
+			s = substr(buf, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); jit = s
+		}
+		br = 0; bs = 0
+		if (match(buf, /"bytes_received"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+			s = substr(buf, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); br = s + 0
+		}
+		if (match(buf, /"bytes_sent"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+			s = substr(buf, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); bs = s + 0
+		}
+		bytes = br + bs
+		if (match(buf, /"name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+			s = substr(buf, RSTART, RLENGTH)
+			sub(/^[^:]*:[[:space:]]*"/, "", s)
+			sub(/"$/, "", s)
+			srv = s
+		}
+		if (dl == 0 && ul == 0 && ping == 0) exit 1
+		printf "%s|%s|%s|%s|%d|%s\n", dl, ul, ping, jit, bytes, srv
+	}' "$pj_file"
+}
+
+parse_iperf3_json() {
+	pi_file=$1
+	awk '
+	BEGIN { buf = "" }
+	{ buf = buf " " $0 }
+	END {
+		sent_bps = 0; recv_bps = 0; bytes = 0
+		if (match(buf, /"sum_sent"[[:space:]]*:[[:space:]]*\{[^}]*\}/)) {
+			blk = substr(buf, RSTART, RLENGTH)
+			if (match(blk, /"bits_per_second"[[:space:]]*:[[:space:]]*[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/)) {
+				s = substr(blk, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); sent_bps = s + 0
+			}
+			if (match(blk, /"bytes"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+				s = substr(blk, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); bytes += s + 0
+			}
+		}
+		if (match(buf, /"sum_received"[[:space:]]*:[[:space:]]*\{[^}]*\}/)) {
+			blk = substr(buf, RSTART, RLENGTH)
+			if (match(blk, /"bits_per_second"[[:space:]]*:[[:space:]]*[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/)) {
+				s = substr(blk, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); recv_bps = s + 0
+			}
+			if (match(blk, /"bytes"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+				s = substr(blk, RSTART, RLENGTH); sub(/.*:/, "", s); gsub(/[[:space:]]/, "", s); bytes += s + 0
+			}
+		}
+		if (sent_bps == 0 && recv_bps == 0) exit 1
+		printf "%.2f|%.2f|%.0f\n", recv_bps / 1000000.0, sent_bps / 1000000.0, bytes
+	}' "$pi_file"
+}
+
+cmd_servers() {
+	now=$(date +%s 2>/dev/null || printf '0')
+	if [ -s "$SERVERS_CACHE" ]; then
+		mt=$(file_mtime "$SERVERS_CACHE")
+		age=$((now - mt))
+		if [ "$age" -ge 0 ] && [ "$age" -lt "$SERVERS_TTL" ]; then
+			cat "$SERVERS_CACHE"
+			return 0
+		fi
+	fi
+	ls_bin=$(find_librespeed || true)
+	if [ -z "$ls_bin" ]; then
+		printf '[]\n'
+		return 0
+	fi
+	tmp_raw="$RUN_DIR/servers-raw.$$"
+	tmp_json="$SERVERS_CACHE.tmp.$$"
+	if ! "$ls_bin" --list > "$tmp_raw" 2>/dev/null; then
+		rm -f "$tmp_raw"
+		if [ -s "$SERVERS_CACHE" ]; then
+			cat "$SERVERS_CACHE"
+			return 0
+		fi
+		printf '[]\n'
+		return 0
+	fi
+	first_ch=$(head -c 1 "$tmp_raw" 2>/dev/null || true)
+	if [ "$first_ch" = "[" ]; then
+		mv -f "$tmp_raw" "$tmp_json"
+	else
+		awk '
+		function esc(s) {
+			gsub(/\\/, "\\\\", s)
+			gsub(/"/, "\\\"", s)
+			gsub(/\r/, "", s)
+			gsub(/\t/, " ", s)
+			return s
+		}
+		BEGIN { print "["; n = 0 }
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			if (match(line, /^[[:space:]]*[0-9]+[[:space:]]*[:\t][[:space:]]*.+$/)) {
+				id = line
+				sub(/^[[:space:]]*/, "", id)
+				sub(/[:\t].*$/, "", id)
+				sub(/[[:space:]]+$/, "", id)
+				name = line
+				sub(/^[[:space:]]*[0-9]+[[:space:]]*[:\t][[:space:]]*/, "", name)
+				sub(/[[:space:]]+$/, "", name)
+				if (n > 0) printf ",\n"
+				printf "  {\"id\":\"%s\",\"name\":\"%s\"}", esc(id), esc(name)
+				n++
+			}
+		}
+		END { if (n > 0) print ""; print "]" }' "$tmp_raw" > "$tmp_json"
+		rm -f "$tmp_raw"
+	fi
+	mv -f "$tmp_json" "$SERVERS_CACHE"
+	cat "$SERVERS_CACHE"
+}
+
+run_internet_worker() {
+	w_srv_id=${1:-}
+	w_custom_url=${2:-}
+	w_dur=${3:-10}
+	w_max_mb=${4:-0}
+	w_ls_bin=${5:-}
+	tmp_out="$RUN_DIR/ls-out.$$"
+	tmp_err="$RUN_DIR/ls-err.$$"
+	tmp_srv="$RUN_DIR/ls-srv.$$.json"
+
+	cleanup_worker() {
+		rm -f "$tmp_out" "$tmp_err" "$tmp_srv" "$CHILD_PID_FILE" "$MODE_FILE" "$PID_FILE"
+	}
+	trap cleanup_worker EXIT INT TERM
+
+	set -- --json --duration "$w_dur"
+	if [ -n "$w_custom_url" ]; then
+		u_esc=$(json_esc "$w_custom_url")
+		printf '[{"id":1,"name":"Custom","server":"%s","dlURL":"garbage.php","ulURL":"empty.php","pingURL":"empty.php","getIpURL":"getIP.php"}]\n' "$u_esc" > "$tmp_srv"
+		set -- "$@" --server-json "$tmp_srv"
+	elif [ -n "$w_srv_id" ]; then
+		set -- "$@" --server "$w_srv_id"
+	fi
+
+	wan_if=$(get_wan_if)
+	base_bytes=$(read_iface_total_bytes "$wan_if")
+	max_bytes=0
+	if [ "$w_max_mb" -gt 0 ]; then
+		max_bytes=$((w_max_mb * 1048576))
+	fi
+	hard_timeout=$((w_dur * 4 + 30))
+	start_ts=$(date +%s 2>/dev/null || printf '0')
+
+	"$w_ls_bin" "$@" </dev/null >"$tmp_out" 2>"$tmp_err" &
+	c_pid=$!
+	printf '%s\n' "$c_pid" > "$CHILD_PID_FILE"
+
+	aborted=""
+	while kill -0 "$c_pid" 2>/dev/null; do
+		sleep 1
+		now_ts=$(date +%s 2>/dev/null || printf '0')
+		if [ "$start_ts" -gt 0 ] && [ "$now_ts" -gt 0 ] && [ $((now_ts - start_ts)) -ge "$hard_timeout" ]; then
+			kill -TERM "$c_pid" 2>/dev/null || true
+			sleep 1
+			kill -KILL "$c_pid" 2>/dev/null || true
+			aborted="timeout exceeded (${hard_timeout}s)"
+			break
+		fi
+		if [ "$max_bytes" -gt 0 ] && [ -n "$wan_if" ]; then
+			cur_bytes=$(read_iface_total_bytes "$wan_if")
+			delta=$((cur_bytes - base_bytes))
+			if [ "$delta" -gt "$max_bytes" ]; then
+				kill -TERM "$c_pid" 2>/dev/null || true
+				sleep 1
+				kill -KILL "$c_pid" 2>/dev/null || true
+				aborted="max_mb cap exceeded (${w_max_mb} MB)"
+				break
+			fi
+		fi
+	done
+
+	rc=0
+	wait "$c_pid" 2>/dev/null || rc=$?
+	if [ -n "$aborted" ]; then
+		set_last_error "$aborted"
+		exit 1
+	fi
+	if [ "$rc" -ne 0 ] || [ ! -s "$tmp_out" ]; then
+		err_msg=$(head -n 1 "$tmp_err" 2>/dev/null || true)
+		set_last_error "${err_msg:-librespeed-cli failed (exit $rc)}"
+		exit 1
+	fi
+	parsed=$(parse_librespeed_json "$tmp_out" || true)
+	if [ -z "$parsed" ]; then
+		set_last_error "failed to parse librespeed-cli output"
+		exit 1
+	fi
+	IFS='|' read -r p_dl p_ul p_ping p_jit p_bytes p_srv <<EOF
+$parsed
+EOF
+	srv_label="$p_srv"
+	if [ -n "$w_custom_url" ]; then
+		srv_label="$w_custom_url"
+	elif [ -n "$w_srv_id" ] && [ "$srv_label" = "auto" ]; then
+		srv_label="server:$w_srv_id"
+	fi
+	is_num "$p_dl" || p_dl=0
+	is_num "$p_ul" || p_ul=0
+	is_num "$p_ping" || p_ping=0
+	is_num "$p_jit" || p_jit=0
+	is_uint "$p_bytes" || p_bytes=0
+	history_append "internet" "$srv_label" "$p_dl" "$p_ul" "$p_ping" "$p_jit" "$p_bytes" >/dev/null
+	set_last_error ""
+}
+
+cmd_run_internet() {
+	r_srv_id=${1:-}
+	r_custom_url=${2:-}
+	r_dur=${3:-10}
+	r_max_mb=${4:-0}
+
+	if test_running; then
+		fail "speedtest already running"
+	fi
+	if [ -n "$r_srv_id" ]; then
+		is_uint "$r_srv_id" || fail "invalid server_id"
+		[ "${#r_srv_id}" -le 10 ] || fail "invalid server_id"
+		r_srv_id=$(strip_lz "$r_srv_id")
+	fi
+	if [ -n "$r_custom_url" ]; then
+		is_safe_url "$r_custom_url" || fail "invalid custom_url"
+	fi
+	is_uint "$r_dur" || fail "invalid duration_sec"
+	r_dur=$(strip_lz "$r_dur")
+	if [ "$r_dur" -lt 5 ] || [ "$r_dur" -gt 30 ]; then
+		fail "duration_sec must be 5..30"
+	fi
+	is_uint "$r_max_mb" || fail "invalid max_mb"
+	r_max_mb=$(strip_lz "$r_max_mb")
+	if [ "$r_max_mb" -ne 0 ] && { [ "$r_max_mb" -lt 10 ] || [ "$r_max_mb" -gt 2048 ]; }; then
+		fail "max_mb must be 0 or 10..2048"
+	fi
+
+	ls_bin=$(find_librespeed || true)
+	if [ -z "$ls_bin" ]; then
+		set_last_error "librespeed-cli not installed"
+		fail "librespeed-cli not installed"
+	fi
+	set_last_error ""
+	printf 'internet\n' > "$MODE_FILE"
+	if [ -x "$0" ]; then
+		"$0" _worker-internet "$r_srv_id" "$r_custom_url" "$r_dur" "$r_max_mb" "$ls_bin" \
+			9>&- </dev/null >/dev/null 2>&1 &
+	else
+		sh "$0" _worker-internet "$r_srv_id" "$r_custom_url" "$r_dur" "$r_max_mb" "$ls_bin" \
+			9>&- </dev/null >/dev/null 2>&1 &
+	fi
+	w_pid=$!
+	printf '%s\n' "$w_pid" > "$PID_FILE"
+	printf '{"started":true,"mode":"internet","pid":%s}\n' "$w_pid"
+}
+
+cmd_cancel() {
+	killed=0
+	if [ -s "$CHILD_PID_FILE" ]; then
+		read -r c_pid < "$CHILD_PID_FILE" || c_pid=""
+		if pid_alive_match "$c_pid" "librespeed-cli" || pid_alive_match "$c_pid" "iperf3"; then
+			kill -TERM "$c_pid" 2>/dev/null || true
+			killed=1
+		fi
+	fi
+	if [ -s "$PID_FILE" ]; then
+		read -r w_pid < "$PID_FILE" || w_pid=""
+		if pid_alive_match "$w_pid" "magmucot-speedtest" || pid_alive_match "$w_pid" "librespeed-cli" || pid_alive_match "$w_pid" "iperf3"; then
+			kill -TERM "$w_pid" 2>/dev/null || true
+			killed=1
+		fi
+	fi
+	if [ "$killed" -eq 1 ]; then
+		for _n in 1 2 3; do
+			test_running || break
+			sleep 1
+		done
+		if [ -s "$CHILD_PID_FILE" ]; then
+			read -r c_pid < "$CHILD_PID_FILE" || c_pid=""
+			if pid_alive_match "$c_pid" "librespeed-cli" || pid_alive_match "$c_pid" "iperf3"; then
+				kill -KILL "$c_pid" 2>/dev/null || true
+			fi
+		fi
+		if [ -s "$PID_FILE" ]; then
+			read -r w_pid < "$PID_FILE" || w_pid=""
+			if pid_alive_match "$w_pid" "magmucot-speedtest" || pid_alive_match "$w_pid" "librespeed-cli" || pid_alive_match "$w_pid" "iperf3"; then
+				kill -KILL "$w_pid" 2>/dev/null || true
+			fi
+		fi
+		set_last_error "cancelled"
+	fi
+	rm -f "$CHILD_PID_FILE" "$PID_FILE" "$MODE_FILE"
+	printf '{"cancelled":%s}\n' "$([ "$killed" -eq 1 ] && printf 'true' || printf 'false')"
+}
+
+stop_iperf_server() {
+	if [ -s "$IPERF_TIMER_PID_FILE" ]; then
+		read -r tm_pid < "$IPERF_TIMER_PID_FILE" || tm_pid=""
+		if is_uint "$tm_pid" && [ -d "/proc/$tm_pid" ]; then
+			kill -TERM "$tm_pid" 2>/dev/null || true
+		fi
+	fi
+	if [ -s "$IPERF_PID_FILE" ]; then
+		read -r s_pid < "$IPERF_PID_FILE" || s_pid=""
+		if pid_alive_match "$s_pid" "iperf3"; then
+			kill -TERM "$s_pid" 2>/dev/null || true
+			for _n in 1 2 3; do
+				pid_alive_match "$s_pid" "iperf3" || break
+				sleep 1
+			done
+			if pid_alive_match "$s_pid" "iperf3"; then
+				kill -KILL "$s_pid" 2>/dev/null || true
+			fi
+		fi
+	fi
+	rm -f "$IPERF_PID_FILE" "$IPERF_PORT_FILE" "$IPERF_TIMER_PID_FILE"
+	trim_file "$IPERF_LOG" "$MAX_LOG_LINES"
+}
+
+cmd_iperf_start() {
+	p_port=${1:-5201}
+	p_timeout=${2:-120}
+	is_uint "$p_port" || fail "invalid port"
+	p_port=$(strip_lz "$p_port")
+	if [ "$p_port" -lt 1024 ] || [ "$p_port" -gt 65535 ]; then
+		fail "port must be 1024..65535"
+	fi
+	is_uint "$p_timeout" || fail "invalid timeout_sec"
+	p_timeout=$(strip_lz "$p_timeout")
+	if [ "$p_timeout" -lt 10 ] || [ "$p_timeout" -gt 300 ]; then
+		fail "timeout_sec must be 10..300"
+	fi
+	ip=$(get_lan_ip)
+	[ -n "$ip" ] || fail "LAN address unavailable"
+	ip_bin=$(find_iperf3 || true)
+	[ -n "$ip_bin" ] || fail "iperf3 not installed"
+
+	stop_iperf_server
+	"$ip_bin" -s -B "$ip" -p "$p_port" --one-off 9>&- </dev/null >"$IPERF_LOG" 2>&1 &
+	s_pid=$!
+	printf '%s\n' "$s_pid" > "$IPERF_PID_FILE"
+	printf '%s\n' "$p_port" > "$IPERF_PORT_FILE"
+	sleep 1
+	trim_file "$IPERF_LOG" "$MAX_LOG_LINES"
+	if ! pid_alive_match "$s_pid" "iperf3"; then
+		rm -f "$IPERF_PID_FILE" "$IPERF_PORT_FILE"
+		err_msg=$(head -n 1 "$IPERF_LOG" 2>/dev/null || true)
+		set_last_error "${err_msg:-iperf3 server failed to start}"
+		fail "${err_msg:-iperf3 server failed to start}"
+	fi
+	if [ -x "$0" ]; then
+		"$0" _iperf-watchdog "$s_pid" "$p_timeout" 9>&- </dev/null >/dev/null 2>&1 &
+	else
+		sh "$0" _iperf-watchdog "$s_pid" "$p_timeout" 9>&- </dev/null >/dev/null 2>&1 &
+	fi
+	printf '%s\n' "$!" > "$IPERF_TIMER_PID_FILE"
+	printf '{"running":true,"pid":%s,"lan_ip":"%s","port":%s,"timeout_sec":%s}\n' \
+		"$s_pid" "$ip" "$p_port" "$p_timeout"
+}
+
+cmd_iperf_watchdog() {
+	wd_pid=${1:-}
+	wd_sec=${2:-120}
+	is_uint "$wd_pid" || exit 0
+	is_uint "$wd_sec" || exit 0
+	sleep "$wd_sec"
+	if pid_alive_match "$wd_pid" "iperf3"; then
+		cur_pid=""
+		if [ -s "$IPERF_PID_FILE" ]; then
+			read -r cur_pid < "$IPERF_PID_FILE" || cur_pid=""
+		fi
+		if [ "$cur_pid" = "$wd_pid" ]; then
+			kill -TERM "$wd_pid" 2>/dev/null || true
+			sleep 1
+			if pid_alive_match "$wd_pid" "iperf3"; then
+				kill -KILL "$wd_pid" 2>/dev/null || true
+			fi
+			rm -f "$IPERF_PID_FILE" "$IPERF_PORT_FILE" "$IPERF_TIMER_PID_FILE"
+			trim_file "$IPERF_LOG" "$MAX_LOG_LINES"
+		fi
+	fi
+}
+
+cmd_iperf_client() {
+	c_target=${1:-}
+	c_port=${2:-5201}
+	c_dur=${3:-10}
+	[ -n "$c_target" ] || fail "specify lan_target_ip"
+	is_rfc1918 "$c_target" || fail "target must be RFC1918 private IPv4"
+	is_uint "$c_port" || fail "invalid port"
+	c_port=$(strip_lz "$c_port")
+	if [ "$c_port" -lt 1024 ] || [ "$c_port" -gt 65535 ]; then
+		fail "port must be 1024..65535"
+	fi
+	is_uint "$c_dur" || fail "invalid duration_sec"
+	c_dur=$(strip_lz "$c_dur")
+	if [ "$c_dur" -lt 1 ] || [ "$c_dur" -gt 30 ]; then
+		fail "duration_sec must be 1..30"
+	fi
+	ip_bin=$(find_iperf3 || true)
+	[ -n "$ip_bin" ] || fail "iperf3 not installed"
+
+	tmp_out="$RUN_DIR/iperf-client.$$"
+	tmp_err="$RUN_DIR/iperf-err.$$"
+	rc=0
+	"$ip_bin" -c "$c_target" -p "$c_port" -t "$c_dur" -J </dev/null >"$tmp_out" 2>"$tmp_err" || rc=$?
+	if [ "$rc" -ne 0 ] || [ ! -s "$tmp_out" ]; then
+		err_msg=$(head -n 1 "$tmp_err" 2>/dev/null || true)
+		rm -f "$tmp_out" "$tmp_err"
+		set_last_error "${err_msg:-iperf3 client failed (exit $rc)}"
+		fail "${err_msg:-iperf3 client failed (exit $rc)}"
+	fi
+	parsed=$(parse_iperf3_json "$tmp_out" || true)
+	rm -f "$tmp_out" "$tmp_err"
+	if [ -z "$parsed" ]; then
+		set_last_error "failed to parse iperf3 JSON output"
+		fail "failed to parse iperf3 JSON output"
+	fi
+	IFS='|' read -r p_dl p_ul p_bytes <<EOF
+$parsed
+EOF
+	set_last_error ""
+	history_append "iperf-client" "$c_target:$c_port" "$p_dl" "$p_ul" "0" "0" "$p_bytes"
+}
+
+cmd_record_lan() {
+	[ "$#" -eq 4 ] || fail "usage: record-lan <dl_mbps> <ul_mbps> <ping_ms> <jitter_ms>"
+	for val in "$1" "$2" "$3" "$4"; do
+		is_num "$val" || fail "invalid numeric value"
+		awk -v v="$val" 'BEGIN { exit !(v + 0 <= 1000000) }' || fail "value out of range"
+	done
+	history_append "lan" "client-router" "$1" "$2" "$3" "$4" "0"
+}
+
+cmd_status_json() {
+	t_run=false
+	t_mode=""
+	if test_running; then
+		t_run=true
+		[ -s "$MODE_FILE" ] && read -r t_mode < "$MODE_FILE" || true
+	fi
+	ls_inst=false
+	find_librespeed >/dev/null 2>&1 && ls_inst=true
+	ip_inst=false
+	find_iperf3 >/dev/null 2>&1 && ip_inst=true
+	ip_run=false
+	ip_port=0
+	if iperf_server_running; then
+		ip_run=true
+		if [ -s "$IPERF_PORT_FILE" ]; then
+			read -r rp < "$IPERF_PORT_FILE" || rp=""
+			is_uint "$rp" && ip_port=$(strip_lz "$rp")
+		fi
+	fi
+	lip=$(get_lan_ip)
+	lerr=$(get_last_error)
+	hist=$(history_read)
+	printf '{"running":%s,"mode":"%s","librespeed_installed":%s,"iperf_installed":%s,"iperf_running":%s,"iperf_port":%s,"lan_ip":"%s","last_error":"%s","history":%s}\n' \
+		"$t_run" "$(json_esc "$t_mode")" "$ls_inst" "$ip_inst" "$ip_run" "$ip_port" \
+		"$(json_esc "$lip")" "$(json_esc "$lerr")" "$hist"
+}
+
+mkdir -p "$RUN_DIR"
+action=${1:-}
+case "$action" in
+	_worker-internet)
+		shift
+		run_internet_worker "$@"
+		exit 0
+		;;
+	_iperf-watchdog)
+		shift
+		cmd_iperf_watchdog "$@"
+		exit 0
+		;;
+esac
+
+exec 9>"$LOCK_FILE"
+flock -x 9
+
+case "$action" in
+	servers) cmd_servers ;;
+	run-internet)
+		shift
+		cmd_run_internet "$@"
+		;;
+	cancel) cmd_cancel ;;
+	iperf-start)
+		shift
+		cmd_iperf_start "$@"
+		;;
+	iperf-stop)
+		stop_iperf_server
+		printf '{"running":false}\n'
+		;;
+	iperf-client)
+		shift
+		cmd_iperf_client "$@"
+		;;
+	record-lan)
+		shift
+		cmd_record_lan "$@"
+		;;
+	status-json) cmd_status_json ;;
+	*) fail "usage: servers | run-internet [server_id] [custom_url] [duration_sec] [max_mb] | cancel | iperf-start [port] [timeout_sec] | iperf-stop | iperf-client <lan_ip> [port] [duration_sec] | record-lan <dl> <ul> <ping> <jitter> | status-json" ;;
+esac

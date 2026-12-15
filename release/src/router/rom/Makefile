@@ -143,6 +143,9 @@ endif
 	mkdir -p $(INSTALLDIR)/usr/sbin
 ifeq ($(BUILD_NAME),RT-BE58U)
 	sh dufs/install.sh "$(INSTALLDIR)"
+	mkdir -p $(INSTALLDIR)/usr/share/magmucot
+	install -m 0644 magmucot/catalog.json $(INSTALLDIR)/usr/share/magmucot/catalog.json
+	install -m 0755 magmucot/magmucot-* $(INSTALLDIR)/usr/sbin/
 endif
 ifeq ($(RTCONFIG_RALINK_MT7622),y)
 	install -m 0755 apps_scripts/mtketh_reset.sh $(INSTALLDIR)/usr/sbin

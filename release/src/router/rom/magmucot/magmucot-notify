@@ -1,0 +1,645 @@
+#!/bin/sh
+# Magmucot Open Notification Hub.
+# Zero outbound traffic until explicitly enabled by the user.
+# Credentials and tokens are passed via curl --config - on stdin (never argv).
+set -eu
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+CFG_DIR=${MAGMUCOT_CFG_DIR:-/jffs/configs/magmucot}
+RUN_DIR=${MAGMUCOT_RUN_DIR:-/var/run/magmucot}
+CONF="$CFG_DIR/notify.conf"
+LOG="$RUN_DIR/notify.log"
+LOCK_FILE="$RUN_DIR/notify.lock"
+MAX_LOG_LINES=200
+
+# Defaults (all outbound disabled by default).
+enabled=0
+syslog_enabled=0
+ntfy_enabled=0
+ntfy_url=""
+ntfy_topic=""
+ntfy_token=""
+gotify_enabled=0
+gotify_url=""
+gotify_token=""
+webhook_enabled=0
+webhook_url=""
+webhook_secret=""
+smtp_enabled=0
+smtp_server=""
+smtp_port=465
+smtp_user=""
+smtp_pass=""
+smtp_from=""
+smtp_to=""
+cooldown_sec=300
+ev_wan_down=1
+ev_wan_up=1
+ev_vpn_down=1
+ev_dns_error=1
+ev_service_error=1
+ev_usb_event=1
+ev_overheat=1
+ev_update_available=1
+
+fail() {
+	printf 'magmucot-notify: %s\n' "$*" >&2
+	exit 1
+}
+
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN {
+		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
+		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+	}
+	{
+		if (NR > 1) printf "\\n"
+		line = $0
+		gsub(/\\/, "\\\\", line)
+		gsub(/"/, "\\\"", line)
+		if (line ~ /[\001-\037]/) {
+			out = ""
+			len = length(line)
+			for (i = 1; i <= len; i++) {
+				c = substr(line, i, 1)
+				if (c in ctrl) out = out ctrl[c]
+				else out = out c
+			}
+			line = out
+		}
+		printf "%s", line
+	}'
+}
+
+curl_esc() {
+	printf '%s' "${1:-}" | awk '
+	{
+		if (NR > 1) printf " "
+		line = $0
+		gsub(/[\001-\037]/, " ", line)
+		gsub(/\\/, "\\\\", line)
+		gsub(/"/, "\\\"", line)
+		printf "%s", line
+	}'
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+strip_lz() {
+	v=${1:-0}
+	while [ "${v#0}" != "$v" ] && [ "$v" != "0" ]; do
+		v=${v#0}
+	done
+	printf '%s' "${v:-0}"
+}
+
+is_rfc1918() {
+	printf '%s\n' "${1:-}" | awk -F. '
+		NF != 4 || NR != 1 { exit 1 }
+		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1 }
+		$1 == 10 { exit 0 }
+		$1 == 172 && $2 >= 16 && $2 <= 31 { exit 0 }
+		$1 == 192 && $2 == 168 { exit 0 }
+		{ exit 1 }'
+}
+
+validate_endpoint_url() {
+	u=${1:-}
+	[ -n "$u" ] || return 0
+	case "$u" in
+		*[[:space:]]*|*[[:cntrl:]]*|*\"*|*\'*|*\`*|*\$*|*\;*|*\|*|*\&*|*\<*|*\>*|\\*|*@*) return 1 ;;
+	esac
+	case "$u" in
+		https://?*) return 0 ;;
+		http://?*)
+			# Allow plaintext HTTP strictly to RFC1918 LAN IPv4 addresses.
+			hostport=${u#http://}
+			hostport=${hostport%%/*}
+			hostport=${hostport%%\?*}
+			host=${hostport%%:*}
+			is_rfc1918 "$host"
+			return $?
+			;;
+		*) return 1 ;;
+	esac
+}
+
+validate_email() {
+	em=${1:-}
+	[ -n "$em" ] || return 0
+	case "$em" in
+		*[[:space:]]*|*[[:cntrl:]]*|*\<*|*\>*|*\"*|*\'*|*\;*|*\|*|*\&*|*\$*|*\`*) return 1 ;;
+	esac
+	printf '%s\n' "$em" | awk 'NR == 1 && /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/ { ok=1 } END { exit !ok }'
+}
+
+validate_hostname() {
+	hn=${1:-}
+	[ -n "$hn" ] || return 0
+	[ "${#hn}" -le 253 ] || return 1
+	printf '%s\n' "$hn" | awk 'NR == 1 && /^[A-Za-z0-9.-]+$/ { ok=1 } END { exit !ok }'
+}
+
+validate_topic() {
+	tp=${1:-}
+	[ -n "$tp" ] || return 0
+	[ "${#tp}" -le 64 ] || return 1
+	case "$tp" in
+		*[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+	return 0
+}
+
+valid_event() {
+	case "${1:-}" in
+		wan_down|wan_up|vpn_down|dns_error|service_error|usb_event|overheat|update_available) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+mask_url_query() {
+	mu=${1:-}
+	case "$mu" in
+		*\?*) printf '%s?***' "${mu%%\?*}" ;;
+		*) printf '%s' "$mu" ;;
+	esac
+}
+
+replace_literal() {
+	rl_text=$1
+	rl_needle=$2
+	[ -n "$rl_needle" ] || { printf '%s' "$rl_text"; return 0; }
+	# Pass needle on line 1 via stdin to avoid argv/environ leaks and awk -v escapes.
+	{ printf '%s\n' "$rl_needle"; printf '%s' "$rl_text"; } | awk '
+		NR == 1 { ndl = $0; nlen = length(ndl); next }
+		{
+			if (NR > 2) printf "\n"
+			hay = $0
+			out = ""
+			while (nlen > 0 && (pos = index(hay, ndl)) > 0) {
+				out = out substr(hay, 1, pos - 1) "[REDACTED]"
+				hay = substr(hay, pos + nlen)
+			}
+			printf "%s%s", out, hay
+		}'
+}
+
+redact() {
+	rd_text=${1:-}
+	rd_text=$(replace_literal "$rd_text" "$ntfy_token")
+	rd_text=$(replace_literal "$rd_text" "$gotify_token")
+	rd_text=$(replace_literal "$rd_text" "$webhook_secret")
+	rd_text=$(replace_literal "$rd_text" "$smtp_pass")
+	if [ -n "$webhook_url" ]; then
+		case "$webhook_url" in
+			*\?*) rd_text=$(replace_literal "$rd_text" "$webhook_url") ;;
+		esac
+	fi
+	printf '%s' "$rd_text" | awk '
+	{
+		s = $0
+		gsub(/[Bb]earer[[:space:]]+[^[:space:]"'\'']+/, "Bearer [REDACTED]", s)
+		gsub(/https?:\/\/[^[:space:]"'\''?]+\?[^[:space:]"'\'']+/, "<url?REDACTED>", s)
+		if (NR > 1) printf " "
+		printf "%s", s
+	}'
+}
+
+log_msg() {
+	lm_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+	lm_clean=$(redact "${1:-}")
+	printf '%s %s\n' "$lm_ts" "$lm_clean" >> "$LOG"
+	if [ -f "$LOG" ]; then
+		tail -n "$MAX_LOG_LINES" "$LOG" > "$LOG.tmp.$$" 2>/dev/null || true
+		mv -f "$LOG.tmp.$$" "$LOG" 2>/dev/null || true
+	fi
+}
+
+load_conf() {
+	[ -s "$CONF" ] || return 0
+	chmod 600 "$CONF" 2>/dev/null || true
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			''|'#'*) continue ;;
+			*=*) ;;
+			*) continue ;;
+		esac
+		k=${line%%=*}
+		v=${line#*=}
+		case "$k" in
+			enabled) case "$v" in 0|1) enabled=$v ;; esac ;;
+			syslog_enabled) case "$v" in 0|1) syslog_enabled=$v ;; esac ;;
+			ntfy_enabled) case "$v" in 0|1) ntfy_enabled=$v ;; esac ;;
+			ntfy_url) ntfy_url=$v ;;
+			ntfy_topic) ntfy_topic=$v ;;
+			ntfy_token) ntfy_token=$v ;;
+			gotify_enabled) case "$v" in 0|1) gotify_enabled=$v ;; esac ;;
+			gotify_url) gotify_url=$v ;;
+			gotify_token) gotify_token=$v ;;
+			webhook_enabled) case "$v" in 0|1) webhook_enabled=$v ;; esac ;;
+			webhook_url) webhook_url=$v ;;
+			webhook_secret) webhook_secret=$v ;;
+			smtp_enabled) case "$v" in 0|1) smtp_enabled=$v ;; esac ;;
+			smtp_server) smtp_server=$v ;;
+			smtp_port) is_uint "$v" && smtp_port=$(strip_lz "$v") ;;
+			smtp_user) smtp_user=$v ;;
+			smtp_pass) smtp_pass=$v ;;
+			smtp_from) smtp_from=$v ;;
+			smtp_to) smtp_to=$v ;;
+			cooldown_sec) is_uint "$v" && cooldown_sec=$(strip_lz "$v") ;;
+			ev_wan_down) case "$v" in 0|1) ev_wan_down=$v ;; esac ;;
+			ev_wan_up) case "$v" in 0|1) ev_wan_up=$v ;; esac ;;
+			ev_vpn_down) case "$v" in 0|1) ev_vpn_down=$v ;; esac ;;
+			ev_dns_error) case "$v" in 0|1) ev_dns_error=$v ;; esac ;;
+			ev_service_error) case "$v" in 0|1) ev_service_error=$v ;; esac ;;
+			ev_usb_event) case "$v" in 0|1) ev_usb_event=$v ;; esac ;;
+			ev_overheat) case "$v" in 0|1) ev_overheat=$v ;; esac ;;
+			ev_update_available) case "$v" in 0|1) ev_update_available=$v ;; esac ;;
+		esac
+	done < "$CONF"
+}
+
+save_conf() {
+	mkdir -p "$CFG_DIR"
+	chmod 700 "$CFG_DIR"
+	tmp_conf="$CONF.tmp.$$"
+	{
+		printf 'enabled=%s\n' "$enabled"
+		printf 'syslog_enabled=%s\n' "$syslog_enabled"
+		printf 'ntfy_enabled=%s\n' "$ntfy_enabled"
+		printf 'ntfy_url=%s\n' "$ntfy_url"
+		printf 'ntfy_topic=%s\n' "$ntfy_topic"
+		printf 'ntfy_token=%s\n' "$ntfy_token"
+		printf 'gotify_enabled=%s\n' "$gotify_enabled"
+		printf 'gotify_url=%s\n' "$gotify_url"
+		printf 'gotify_token=%s\n' "$gotify_token"
+		printf 'webhook_enabled=%s\n' "$webhook_enabled"
+		printf 'webhook_url=%s\n' "$webhook_url"
+		printf 'webhook_secret=%s\n' "$webhook_secret"
+		printf 'smtp_enabled=%s\n' "$smtp_enabled"
+		printf 'smtp_server=%s\n' "$smtp_server"
+		printf 'smtp_port=%s\n' "$smtp_port"
+		printf 'smtp_user=%s\n' "$smtp_user"
+		printf 'smtp_pass=%s\n' "$smtp_pass"
+		printf 'smtp_from=%s\n' "$smtp_from"
+		printf 'smtp_to=%s\n' "$smtp_to"
+		printf 'cooldown_sec=%s\n' "$cooldown_sec"
+		printf 'ev_wan_down=%s\n' "$ev_wan_down"
+		printf 'ev_wan_up=%s\n' "$ev_wan_up"
+		printf 'ev_vpn_down=%s\n' "$ev_vpn_down"
+		printf 'ev_dns_error=%s\n' "$ev_dns_error"
+		printf 'ev_service_error=%s\n' "$ev_service_error"
+		printf 'ev_usb_event=%s\n' "$ev_usb_event"
+		printf 'ev_overheat=%s\n' "$ev_overheat"
+		printf 'ev_update_available=%s\n' "$ev_update_available"
+	} > "$tmp_conf"
+	chmod 600 "$tmp_conf"
+	mv -f "$tmp_conf" "$CONF"
+}
+
+bool_json() {
+	[ "${1:-0}" = "1" ] && printf 'true' || printf 'false'
+}
+
+cfg_flag() {
+	[ -n "${1:-}" ] && printf 'true' || printf 'false'
+}
+
+event_enabled() {
+	case "$1" in
+		wan_down) [ "$ev_wan_down" = "1" ] ;;
+		wan_up) [ "$ev_wan_up" = "1" ] ;;
+		vpn_down) [ "$ev_vpn_down" = "1" ] ;;
+		dns_error) [ "$ev_dns_error" = "1" ] ;;
+		service_error) [ "$ev_service_error" = "1" ] ;;
+		usb_event) [ "$ev_usb_event" = "1" ] ;;
+		overheat) [ "$ev_overheat" = "1" ] ;;
+		update_available) [ "$ev_update_available" = "1" ] ;;
+		*) return 1 ;;
+	esac
+}
+
+sanitize_message() {
+	printf '%s' "${1:-}" | tr '\r\n\t' '   ' | awk '{
+		gsub(/[\001-\037]/, " ")
+		print substr($0, 1, 500)
+	}'
+}
+
+send_syslog() {
+	s_ev=$1
+	s_msg=$2
+	if command -v logger >/dev/null 2>&1; then
+		logger -t magmucot -- "$s_ev: $s_msg" 2>/dev/null || return 1
+	fi
+	return 0
+}
+
+send_ntfy() {
+	s_ev=$1
+	s_msg=$2
+	command -v curl >/dev/null 2>&1 || return 1
+	[ -n "$ntfy_url" ] && [ -n "$ntfy_topic" ] || return 1
+	validate_endpoint_url "$ntfy_url" || return 1
+	validate_topic "$ntfy_topic" || return 1
+	base=${ntfy_url%/}
+	{
+		printf 'url = "%s/%s"\n' "$(curl_esc "$base")" "$(curl_esc "$ntfy_topic")"
+		printf 'request = "POST"\n'
+		printf 'header = "Title: Magmucot (%s)"\n' "$(curl_esc "$s_ev")"
+		printf 'header = "Content-Type: text/plain"\n'
+		if [ -n "$ntfy_token" ]; then
+			printf 'header = "Authorization: Bearer %s"\n' "$(curl_esc "$ntfy_token")"
+		fi
+		# Prefix avoids curl treating a leading '@' as a local file include.
+		printf 'data = "[%s] %s"\n' "$(curl_esc "$s_ev")" "$(curl_esc "$s_msg")"
+	} | curl -fsS --connect-timeout 5 --max-time 10 --config - >/dev/null 2>&1
+}
+
+send_gotify() {
+	s_ev=$1
+	s_msg=$2
+	command -v curl >/dev/null 2>&1 || return 1
+	[ -n "$gotify_url" ] && [ -n "$gotify_token" ] || return 1
+	validate_endpoint_url "$gotify_url" || return 1
+	base=${gotify_url%/}
+	payload=$(printf '{"title":"Magmucot (%s)","message":"%s","priority":5}' \
+		"$(json_esc "$s_ev")" "$(json_esc "$s_msg")")
+	{
+		printf 'url = "%s/message"\n' "$(curl_esc "$base")"
+		printf 'request = "POST"\n'
+		printf 'header = "X-Gotify-Key: %s"\n' "$(curl_esc "$gotify_token")"
+		printf 'header = "Content-Type: application/json"\n'
+		printf 'data = "%s"\n' "$(curl_esc "$payload")"
+	} | curl -fsS --connect-timeout 5 --max-time 10 --config - >/dev/null 2>&1
+}
+
+send_webhook() {
+	s_ev=$1
+	s_msg=$2
+	command -v curl >/dev/null 2>&1 || return 1
+	[ -n "$webhook_url" ] || return 1
+	validate_endpoint_url "$webhook_url" || return 1
+	w_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+	payload=$(printf '{"source":"magmucot","event":"%s","message":"%s","timestamp":"%s"}' \
+		"$(json_esc "$s_ev")" "$(json_esc "$s_msg")" "$w_ts")
+	{
+		printf 'url = "%s"\n' "$(curl_esc "$webhook_url")"
+		printf 'request = "POST"\n'
+		printf 'header = "Content-Type: application/json"\n'
+		if [ -n "$webhook_secret" ]; then
+			printf 'header = "X-Magmucot-Secret: %s"\n' "$(curl_esc "$webhook_secret")"
+		fi
+		printf 'data = "%s"\n' "$(curl_esc "$payload")"
+	} | curl -fsS --connect-timeout 5 --max-time 10 --config - >/dev/null 2>&1
+}
+
+send_smtp() {
+	s_ev=$1
+	s_msg=$2
+	command -v curl >/dev/null 2>&1 || return 1
+	[ -n "$smtp_server" ] && [ -n "$smtp_from" ] && [ -n "$smtp_to" ] || return 1
+	validate_hostname "$smtp_server" || return 1
+	validate_email "$smtp_from" || return 1
+	validate_email "$smtp_to" || return 1
+	tmp_mail="$RUN_DIR/smtp-msg.$$"
+	{
+		printf 'From: %s\n' "$smtp_from"
+		printf 'To: %s\n' "$smtp_to"
+		printf 'Subject: [Magmucot] %s\n' "$s_ev"
+		printf 'Content-Type: text/plain; charset=utf-8\n\n'
+		printf '%s\n' "$s_msg"
+	} > "$tmp_mail"
+	chmod 600 "$tmp_mail"
+	scheme=smtp
+	if [ "$smtp_port" -eq 465 ]; then
+		scheme=smtps
+	fi
+	rc=0
+	{
+		printf 'url = "%s://%s:%s"\n' "$scheme" "$(curl_esc "$smtp_server")" "$smtp_port"
+		if [ "$scheme" = "smtp" ]; then
+			printf 'ssl-reqd\n'
+		fi
+		printf 'mail-from = "%s"\n' "$(curl_esc "$smtp_from")"
+		printf 'mail-rcpt = "%s"\n' "$(curl_esc "$smtp_to")"
+		printf 'upload-file = "%s"\n' "$(curl_esc "$tmp_mail")"
+		if [ -n "$smtp_user" ]; then
+			printf 'user = "%s:%s"\n' "$(curl_esc "$smtp_user")" "$(curl_esc "$smtp_pass")"
+		fi
+	} | curl -fsS --connect-timeout 5 --max-time 15 --config - >/dev/null 2>&1 || rc=$?
+	rm -f "$tmp_mail"
+	return "$rc"
+}
+
+dispatch_channels() {
+	dc_only=$1
+	dc_ev=$2
+	dc_msg=$3
+	dc_sent=0
+	dc_errs=""
+
+	for ch in syslog ntfy gotify webhook smtp; do
+		if [ "$dc_only" != "all" ] && [ "$dc_only" != "$ch" ]; then
+			continue
+		fi
+		ch_en=0
+		case "$ch" in
+			syslog) ch_en=$syslog_enabled ;;
+			ntfy) ch_en=$ntfy_enabled ;;
+			gotify) ch_en=$gotify_enabled ;;
+			webhook) ch_en=$webhook_enabled ;;
+			smtp) ch_en=$smtp_enabled ;;
+		esac
+		if [ "$ch_en" != "1" ]; then
+			continue
+		fi
+		if "send_$ch" "$dc_ev" "$dc_msg"; then
+			dc_sent=$((dc_sent + 1))
+			log_msg "sent event=$dc_ev channel=$ch ok"
+		else
+			log_msg "sent event=$dc_ev channel=$ch failed"
+			if [ -n "$dc_errs" ]; then
+				dc_errs="$dc_errs,\"$ch\""
+			else
+				dc_errs="\"$ch\""
+			fi
+		fi
+	done
+	printf '%s|%s' "$dc_sent" "$dc_errs"
+}
+
+cmd_get_config() {
+	masked_wh=$(mask_url_query "$webhook_url")
+	printf '{"enabled":%s,"cooldown_sec":%s,"syslog":{"enabled":%s},"ntfy":{"enabled":%s,"url":"%s","topic":"%s","token_configured":%s},"gotify":{"enabled":%s,"url":"%s","token_configured":%s},"webhook":{"enabled":%s,"url":"%s","url_configured":%s,"secret_configured":%s},"smtp":{"enabled":%s,"server":"%s","port":%s,"user":"%s","pass_configured":%s,"from":"%s","to":"%s"},"events":{"wan_down":%s,"wan_up":%s,"vpn_down":%s,"dns_error":%s,"service_error":%s,"usb_event":%s,"overheat":%s,"update_available":%s}}\n' \
+		"$(bool_json "$enabled")" "$cooldown_sec" \
+		"$(bool_json "$syslog_enabled")" \
+		"$(bool_json "$ntfy_enabled")" "$(json_esc "$ntfy_url")" "$(json_esc "$ntfy_topic")" "$(cfg_flag "$ntfy_token")" \
+		"$(bool_json "$gotify_enabled")" "$(json_esc "$gotify_url")" "$(cfg_flag "$gotify_token")" \
+		"$(bool_json "$webhook_enabled")" "$(json_esc "$masked_wh")" "$(cfg_flag "$webhook_url")" "$(cfg_flag "$webhook_secret")" \
+		"$(bool_json "$smtp_enabled")" "$(json_esc "$smtp_server")" "$smtp_port" "$(json_esc "$smtp_user")" "$(cfg_flag "$smtp_pass")" "$(json_esc "$smtp_from")" "$(json_esc "$smtp_to")" \
+		"$(bool_json "$ev_wan_down")" "$(bool_json "$ev_wan_up")" "$(bool_json "$ev_vpn_down")" "$(bool_json "$ev_dns_error")" \
+		"$(bool_json "$ev_service_error")" "$(bool_json "$ev_usb_event")" "$(bool_json "$ev_overheat")" "$(bool_json "$ev_update_available")"
+}
+
+cmd_status_json() {
+	last_json=""
+	first=1
+	for ev in wan_down wan_up vpn_down dns_error service_error usb_event overheat update_available; do
+		ts=0
+		if [ -s "$RUN_DIR/notify-last-$ev" ]; then
+			read -r rt < "$RUN_DIR/notify-last-$ev" || rt=0
+			is_uint "$rt" && ts=$(strip_lz "$rt")
+		fi
+		if [ "$first" -eq 0 ]; then
+			last_json="$last_json,"
+		fi
+		last_json="$last_json\"$ev\":$ts"
+		first=0
+	done
+	cfg_json=$(cmd_get_config)
+	printf '{"config":%s,"last_sent":{%s}}\n' "$cfg_json" "$last_json"
+}
+
+cmd_set_config() {
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			''|'#'*) continue ;;
+			*=*) ;;
+			*) fail "expected KEY=VALUE lines on stdin" ;;
+		esac
+		k=${line%%=*}
+		v=${line#*=}
+		case "$v" in *[[:cntrl:]]*) fail "control characters not allowed for $k" ;; esac
+		case "$k" in
+			enabled) case "$v" in 0|1) enabled=$v ;; *) fail "enabled must be 0 or 1" ;; esac ;;
+			syslog_enabled) case "$v" in 0|1) syslog_enabled=$v ;; *) fail "syslog_enabled must be 0 or 1" ;; esac ;;
+			ntfy_enabled) case "$v" in 0|1) ntfy_enabled=$v ;; *) fail "ntfy_enabled must be 0 or 1" ;; esac ;;
+			ntfy_url) validate_endpoint_url "$v" || fail "invalid ntfy_url"; ntfy_url=$v ;;
+			ntfy_topic) validate_topic "$v" || fail "invalid ntfy_topic"; ntfy_topic=$v ;;
+			ntfy_token) [ "$v" = "__KEEP__" ] || ntfy_token=$v ;;
+			gotify_enabled) case "$v" in 0|1) gotify_enabled=$v ;; *) fail "gotify_enabled must be 0 or 1" ;; esac ;;
+			gotify_url) validate_endpoint_url "$v" || fail "invalid gotify_url"; gotify_url=$v ;;
+			gotify_token) [ "$v" = "__KEEP__" ] || gotify_token=$v ;;
+			webhook_enabled) case "$v" in 0|1) webhook_enabled=$v ;; *) fail "webhook_enabled must be 0 or 1" ;; esac ;;
+			webhook_url)
+				if [ "$v" != "__KEEP__" ]; then
+					validate_endpoint_url "$v" || fail "invalid webhook_url"
+					webhook_url=$v
+				fi
+				;;
+			webhook_secret) [ "$v" = "__KEEP__" ] || webhook_secret=$v ;;
+			smtp_enabled) case "$v" in 0|1) smtp_enabled=$v ;; *) fail "smtp_enabled must be 0 or 1" ;; esac ;;
+			smtp_server) validate_hostname "$v" || fail "invalid smtp_server"; smtp_server=$v ;;
+			smtp_port)
+				is_uint "$v" || fail "invalid smtp_port"
+				sp=$(strip_lz "$v")
+				if [ "$sp" -lt 1 ] || [ "$sp" -gt 65535 ]; then fail "smtp_port must be 1..65535"; fi
+				smtp_port=$sp
+				;;
+			smtp_user) smtp_user=$v ;;
+			smtp_pass) [ "$v" = "__KEEP__" ] || smtp_pass=$v ;;
+			smtp_from) validate_email "$v" || fail "invalid smtp_from"; smtp_from=$v ;;
+			smtp_to) validate_email "$v" || fail "invalid smtp_to"; smtp_to=$v ;;
+			cooldown_sec)
+				is_uint "$v" || fail "invalid cooldown_sec"
+				cs=$(strip_lz "$v")
+				if [ "$cs" -gt 86400 ]; then fail "cooldown_sec must be 0..86400"; fi
+				cooldown_sec=$cs
+				;;
+			ev_wan_down) case "$v" in 0|1) ev_wan_down=$v ;; *) fail "invalid $k" ;; esac ;;
+			ev_wan_up) case "$v" in 0|1) ev_wan_up=$v ;; *) fail "invalid $k" ;; esac ;;
+			ev_vpn_down) case "$v" in 0|1) ev_vpn_down=$v ;; *) fail "invalid $k" ;; esac ;;
+			ev_dns_error) case "$v" in 0|1) ev_dns_error=$v ;; *) fail "invalid $k" ;; esac ;;
+			ev_service_error) case "$v" in 0|1) ev_service_error=$v ;; *) fail "invalid $k" ;; esac ;;
+			ev_usb_event) case "$v" in 0|1) ev_usb_event=$v ;; *) fail "invalid $k" ;; esac ;;
+			ev_overheat) case "$v" in 0|1) ev_overheat=$v ;; *) fail "invalid $k" ;; esac ;;
+			ev_update_available) case "$v" in 0|1) ev_update_available=$v ;; *) fail "invalid $k" ;; esac ;;
+			*) fail "unknown key: $k" ;;
+		esac
+	done
+	save_conf
+	log_msg "configuration updated"
+	cmd_get_config
+}
+
+cmd_event() {
+	ev=${1:-}
+	msg=$(sanitize_message "${2:-$ev}")
+	valid_event "$ev" || fail "unknown event_type: $ev"
+	if [ "$enabled" != "1" ]; then
+		printf '{"sent":0,"suppressed":true,"reason":"disabled","errors":[]}\n'
+		return 0
+	fi
+	if ! event_enabled "$ev"; then
+		printf '{"sent":0,"suppressed":true,"reason":"event_disabled","errors":[]}\n'
+		return 0
+	fi
+	now=$(date +%s 2>/dev/null || printf '0')
+	last_file="$RUN_DIR/notify-last-$ev"
+	if [ "$cooldown_sec" -gt 0 ] && [ -s "$last_file" ]; then
+		read -r last_ts < "$last_file" || last_ts=0
+		if is_uint "$last_ts"; then
+			last_ts=$(strip_lz "$last_ts")
+			elapsed=$((now - last_ts))
+			if [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt "$cooldown_sec" ]; then
+				log_msg "suppressed event=$ev cooldown remaining=$((cooldown_sec - elapsed))s"
+				printf '{"sent":0,"suppressed":true,"reason":"cooldown","errors":[]}\n'
+				return 0
+			fi
+		fi
+	fi
+	printf '%s\n' "$now" > "$last_file.tmp.$$"
+	mv -f "$last_file.tmp.$$" "$last_file"
+	res=$(dispatch_channels "all" "$ev" "$msg")
+	IFS='|' read -r r_sent r_errs <<EOF
+$res
+EOF
+	printf '{"sent":%s,"suppressed":false,"errors":[%s]}\n' "${r_sent:-0}" "${r_errs:-}"
+}
+
+cmd_test() {
+	ch=${1:-all}
+	case "$ch" in
+		all|syslog|ntfy|gotify|webhook|smtp) ;;
+		*) fail "invalid channel: $ch" ;;
+	esac
+	if [ "$ch" = "all" ] && [ "$enabled" != "1" ]; then
+		fail "notifications are disabled (set enabled=1 first)"
+	fi
+	res=$(dispatch_channels "$ch" "test" "Magmucot notification test")
+	IFS='|' read -r r_sent r_errs <<EOF
+$res
+EOF
+	printf '{"sent":%s,"channel":"%s","errors":[%s]}\n' "${r_sent:-0}" "$ch" "${r_errs:-}"
+}
+
+cmd_logs() {
+	if [ -f "$LOG" ]; then
+		tail -n "$MAX_LOG_LINES" "$LOG"
+	fi
+}
+
+mkdir -p "$RUN_DIR"
+exec 9>"$LOCK_FILE"
+flock -x 9
+load_conf
+
+action=${1:-}
+case "$action" in
+	status-json) cmd_status_json ;;
+	get-config) cmd_get_config ;;
+	set-config) cmd_set_config ;;
+	event) shift; cmd_event "$@" ;;
+	test) shift; cmd_test "$@" ;;
+	logs) cmd_logs ;;
+	*) fail "usage: status-json | get-config | set-config | event <event_type> [message] | test [channel] | logs" ;;
+esac

@@ -1,0 +1,749 @@
+#!/bin/sh
+# Magmucot AdGuard Home manager for ASUS RT-BE58U (3006 line).
+set -eu
+_ORIG_PATH=${PATH:-}
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+if [ -z "${GATEWAY_INTERFACE:-}" ] && ! command -v awk >/dev/null 2>&1; then
+	PATH="${PATH}${_ORIG_PATH:+:$_ORIG_PATH}"
+fi
+umask 077
+
+if [ -z "${GATEWAY_INTERFACE:-}" ]; then
+	CFG_DIR=${MAGMUCOT_CFG_DIR:-/jffs/configs/magmucot}
+	RUN_DIR=${MAGMUCOT_RUN_DIR:-/var/run/magmucot}
+	MOUNTS_FILE=${MAGMUCOT_MOUNTS:-/proc/mounts}
+	USB_ROOT_OVERRIDE=${MAGMUCOT_USB_ROOT:-}
+	USB_ROOT_OVERRIDE_SET=${MAGMUCOT_USB_ROOT+1}
+	BIN_DIR=${MAGMUCOT_BIN_DIR:-/usr/sbin}
+	NVRAM_BIN=${MAGMUCOT_NVRAM:-nvram}
+	CURL_BIN=${MAGMUCOT_CURL:-curl}
+	SERVICE_BIN=${MAGMUCOT_SERVICE:-service}
+	POSTCONF_FILE=${MAGMUCOT_POSTCONF:-/jffs/scripts/dnsmasq.postconf}
+else
+	CFG_DIR=/jffs/configs/magmucot
+	RUN_DIR=/var/run/magmucot
+	MOUNTS_FILE=/proc/mounts
+	USB_ROOT_OVERRIDE=
+	USB_ROOT_OVERRIDE_SET=
+	BIN_DIR=/usr/sbin
+	NVRAM_BIN=nvram
+	CURL_BIN=curl
+	SERVICE_BIN=service
+	POSTCONF_FILE=/jffs/scripts/dnsmasq.postconf
+fi
+
+case "$0" in
+	*/*) _sdir=${0%/*} ;;
+	*) _sdir=. ;;
+esac
+SCRIPT_DIR=$(CDPATH= cd -- "$_sdir" && pwd)
+AGH_CFG_DIR="$CFG_DIR/adguard"
+SETTINGS_FILE="$AGH_CFG_DIR/settings.conf"
+YAML_FILE="$AGH_CFG_DIR/AdGuardHome.yaml"
+USER_RULES_FILE="$AGH_CFG_DIR/user_rules.txt"
+API_AUTH_FILE="$AGH_CFG_DIR/api.conf"
+PID_FILE="$RUN_DIR/adguard.pid"
+LOG_FILE="$RUN_DIR/adguard.log"
+RESTARTS_FILE="$RUN_DIR/agh-restarts"
+ERR_FILE="$RUN_DIR/state/adguardhome.error"
+LOCK_FILE="$RUN_DIR/adguard.lock"
+
+BEGIN_MARK="# MAGMUCOT-AGH-BEGIN"
+END_MARK="# MAGMUCOT-AGH-END"
+
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN { first = 1 }
+	{
+		if (!first) printf "\\n"
+		first = 0
+		s = $0
+		gsub(/\\/, "\\\\", s)
+		gsub(/"/, "\\\"", s)
+		gsub(/\r/, "\\r", s)
+		gsub(/\t/, "\\t", s)
+		gsub(/[\001-\010\013\014\016-\037]/, "", s)
+		printf "%s", s
+	}'
+}
+
+yaml_sq() {
+	# Single-quote scalar safely for YAML (doubling single quotes, stripping control chars).
+	printf "'%s'" "$(printf '%s' "${1:-}" | tr -d '\000-\010\013-\037\177' | sed "s/'/''/g")"
+}
+
+ensure_dirs() {
+	mkdir -p "$AGH_CFG_DIR" "$RUN_DIR" "$RUN_DIR/state"
+	chmod 0700 "$CFG_DIR" "$AGH_CFG_DIR" "$RUN_DIR" "$RUN_DIR/state" 2>/dev/null || true
+}
+
+append_log() {
+	ensure_dirs
+	_ts=$(date '+%Y-%m-%d %H:%M:%S')
+	printf '%s %s\n' "$_ts" "$*" >> "$LOG_FILE"
+	chmod 0600 "$LOG_FILE" 2>/dev/null || true
+	_lc=$(wc -l < "$LOG_FILE" 2>/dev/null | awk '{print $1+0}')
+	if [ "${_lc:-0}" -gt 200 ]; then
+		tail -n 200 "$LOG_FILE" > "$LOG_FILE.tmp.$$" && mv "$LOG_FILE.tmp.$$" "$LOG_FILE"
+		chmod 0600 "$LOG_FILE" 2>/dev/null || true
+	fi
+}
+
+fail() {
+	append_log "ERROR: $*" 2>/dev/null || true
+	printf 'magmucot-adguard: %s\n' "$*" >&2
+	exit 1
+}
+
+nvram_get() {
+	"$NVRAM_BIN" get "$1" 2>/dev/null || true
+}
+
+valid_ipv4() {
+	printf '%s\n' "${1:-}" | awk -F. '
+		NF != 4 || NR != 1 || $1 == 0 || $1 >= 224 { exit 1 }
+		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1 }'
+}
+
+valid_upstream() {
+	_u="$1"
+	case "$_u" in
+		''|*[[:space:]]*|*[[:cntrl:]]*) return 1 ;;
+		https://*|tls://*|quic://*|sdns://*|tcp://*|h3://*) return 0 ;;
+		\[*\]:*) return 0 ;;
+		*:*)
+			_h=${_u%:*}
+			_p=${_u##*:}
+			case "$_p" in ''|*[!0-9]*) return 1 ;; esac
+			[ "$_p" -ge 1 ] && [ "$_p" -le 65535 ] || return 1
+			valid_ipv4 "$_h"
+			;;
+		*)
+			valid_ipv4 "$_u"
+			;;
+	esac
+}
+
+detect_usb_root() {
+	if [ -n "$USB_ROOT_OVERRIDE_SET" ]; then
+		if [ -n "$USB_ROOT_OVERRIDE" ] && [ -d "$USB_ROOT_OVERRIDE" ]; then
+			readlink -f "$USB_ROOT_OVERRIDE"
+			return 0
+		fi
+		return 1
+	fi
+	[ -r "$MOUNTS_FILE" ] || return 1
+	_best=
+	_best_prio=-1
+	_cands=$(awk '
+		{
+			mnt = $2; fs = $3; opts = $4
+			gsub(/\\040/, " ", mnt)
+			if (mnt !~ /^\/tmp\/mnt\/[^\/]+$/) next
+			if (mnt ~ /[[:cntrl:]]/) next
+			if (fs != "ext4" && fs != "ext3" && fs != "ext2" && fs != "btrfs" && fs != "xfs") next
+			n = split(opts, a, ",")
+			rw = 0
+			for (i = 1; i <= n; i++) if (a[i] == "rw") rw = 1
+			if (rw) print mnt
+		}' "$MOUNTS_FILE")
+	_old_ifs=$IFS
+	IFS='
+'
+	for _cand in $_cands; do
+		[ -d "$_cand" ] || continue
+		[ "$(readlink -f "$_cand" 2>/dev/null || true)" = "$_cand" ] || continue
+		_prio=0
+		if [ -d "$_cand/magmucot" ]; then _prio=2
+		elif [ -d "$_cand/entware" ]; then _prio=1; fi
+		if [ "$_prio" -gt "$_best_prio" ]; then
+			_best=$_cand
+			_best_prio=$_prio
+		fi
+	done
+	IFS=$_old_ifs
+	[ -n "$_best" ] || return 1
+	printf '%s\n' "$_best"
+}
+
+get_lan_ip() {
+	_ip=$(nvram_get lan_ipaddr)
+	if valid_ipv4 "$_ip"; then
+		printf '%s\n' "$_ip"
+	else
+		printf '%s\n' "127.0.0.1"
+	fi
+}
+
+default_upstreams() {
+	# Prefer router-configured WAN DNS servers; fall back to Quad9 DoH.
+	_wan_dns="$(nvram_get wan0_dns) $(nvram_get wan_dns)"
+	_out=
+	for _d in $_wan_dns; do
+		if valid_ipv4 "$_d"; then
+			case ",$_out," in
+				*",$_d,"*) ;;
+				*) _out="${_out:+$_out,}$_d" ;;
+			esac
+		fi
+	done
+	if [ -n "$_out" ]; then
+		printf '%s\n' "$_out"
+	else
+		printf '%s\n' "https://dns.quad9.net/dns-query"
+	fi
+}
+
+load_settings() {
+	SET_DNS_MODE=upstream
+	SET_UI_PORT=3000
+	SET_UPSTREAMS=$(default_upstreams)
+	SET_DNSSEC=1
+	SET_FILTER_ADGUARD=1
+	SET_FILTER_OISD=0
+	SET_FILTER_STEVENBLACK=0
+	SET_FILTER_URLHAUS=0
+	SET_QUERYLOG_INTERVAL=24h
+	SET_STATS_INTERVAL=24h
+	SET_PROTECTION=1
+	SET_IPV6=0
+
+	[ -r "$SETTINGS_FILE" ] || return 0
+	while IFS= read -r _line; do
+		case "$_line" in
+			dns_mode=upstream|dns_mode=direct) SET_DNS_MODE=${_line#dns_mode=} ;;
+			ui_port=*)
+				_p=${_line#ui_port=}
+				case "$_p" in ''|*[!0-9]*) ;; *)
+					if [ "$_p" -ge 1024 ] && [ "$_p" -le 65535 ]; then SET_UI_PORT=$_p; fi ;;
+				esac
+				;;
+			upstream_dns=*)
+				_v=${_line#upstream_dns=}
+				if [ -n "$_v" ]; then SET_UPSTREAMS=$_v; fi
+				;;
+			enable_dnssec=0|enable_dnssec=1) SET_DNSSEC=${_line#enable_dnssec=} ;;
+			filter_adguard=0|filter_adguard=1) SET_FILTER_ADGUARD=${_line#filter_adguard=} ;;
+			filter_oisd=0|filter_oisd=1) SET_FILTER_OISD=${_line#filter_oisd=} ;;
+			filter_stevenblack=0|filter_stevenblack=1) SET_FILTER_STEVENBLACK=${_line#filter_stevenblack=} ;;
+			filter_urlhaus=0|filter_urlhaus=1) SET_FILTER_URLHAUS=${_line#filter_urlhaus=} ;;
+			querylog_interval=1h|querylog_interval=6h|querylog_interval=24h|querylog_interval=168h|querylog_interval=720h)
+				SET_QUERYLOG_INTERVAL=${_line#querylog_interval=} ;;
+			stats_interval=24h|stats_interval=168h|stats_interval=720h)
+				SET_STATS_INTERVAL=${_line#stats_interval=} ;;
+			protection_enabled=0|protection_enabled=1) SET_PROTECTION=${_line#protection_enabled=} ;;
+			ipv6=0|ipv6=1) SET_IPV6=${_line#ipv6=} ;;
+		esac
+	done < "$SETTINGS_FILE"
+}
+
+save_settings() {
+	ensure_dirs
+	_tmp="$SETTINGS_FILE.tmp.$$"
+	{
+		printf 'dns_mode=%s\n' "$SET_DNS_MODE"
+		printf 'ui_port=%s\n' "$SET_UI_PORT"
+		printf 'upstream_dns=%s\n' "$SET_UPSTREAMS"
+		printf 'enable_dnssec=%s\n' "$SET_DNSSEC"
+		printf 'filter_adguard=%s\n' "$SET_FILTER_ADGUARD"
+		printf 'filter_oisd=%s\n' "$SET_FILTER_OISD"
+		printf 'filter_stevenblack=%s\n' "$SET_FILTER_STEVENBLACK"
+		printf 'filter_urlhaus=%s\n' "$SET_FILTER_URLHAUS"
+		printf 'querylog_interval=%s\n' "$SET_QUERYLOG_INTERVAL"
+		printf 'stats_interval=%s\n' "$SET_STATS_INTERVAL"
+		printf 'protection_enabled=%s\n' "$SET_PROTECTION"
+		printf 'ipv6=%s\n' "$SET_IPV6"
+	} > "$_tmp"
+	chmod 0600 "$_tmp"
+	mv "$_tmp" "$SETTINGS_FILE"
+}
+
+bool_yaml() {
+	if [ "$1" = "1" ]; then echo true; else echo false; fi
+}
+
+write_yaml() {
+	ensure_dirs
+	load_settings
+	_lan=$(get_lan_ip)
+	if [ "$SET_DNS_MODE" = "direct" ]; then
+		_dns_port=53
+	else
+		_dns_port=5353
+	fi
+	_tmp="$YAML_FILE.tmp.$$"
+	{
+		printf 'schema_version: 29\n'
+		printf 'http:\n'
+		printf '  address: %s:%s\n' "$_lan" "$SET_UI_PORT"
+		printf '  session_ttl: 720h\n'
+		printf 'bind_host: %s\n' "$_lan"
+		printf 'bind_port: %s\n' "$SET_UI_PORT"
+		printf 'dns:\n'
+		printf '  bind_hosts:\n'
+		if [ "$SET_DNS_MODE" = "direct" ]; then
+			printf '    - %s\n' "$_lan"
+			printf '    - 127.0.0.1\n'
+		else
+			printf '    - 127.0.0.1\n'
+			if [ "$SET_IPV6" = "1" ]; then
+				printf '    - "::1"\n'
+			fi
+		fi
+		printf '  port: %s\n' "$_dns_port"
+		printf '  cache_size: 4194304\n'
+		printf '  protection_enabled: %s\n' "$(bool_yaml "$SET_PROTECTION")"
+		printf '  enable_dnssec: %s\n' "$(bool_yaml "$SET_DNSSEC")"
+		printf '  upstream_dns:\n'
+		_old_ifs=$IFS
+		IFS=,
+		_has_up=0
+		for _u in $SET_UPSTREAMS; do
+			if valid_upstream "$_u"; then
+				printf '    - %s\n' "$(yaml_sq "$_u")"
+				_has_up=1
+			fi
+		done
+		IFS=$_old_ifs
+		if [ "$_has_up" = "0" ]; then
+			printf '    - %s\n' "$(yaml_sq "https://dns.quad9.net/dns-query")"
+		fi
+		if [ "$SET_DNS_MODE" = "direct" ]; then
+			printf '  local_ptr_upstreams:\n'
+			printf '    - "127.0.0.1:5354"\n'
+			printf '  use_private_ptr_resolvers: true\n'
+		fi
+		printf 'querylog:\n'
+		printf '  enabled: true\n'
+		printf '  interval: %s\n' "$SET_QUERYLOG_INTERVAL"
+		printf '  size_memory: 500\n'
+		printf '  ignored: []\n'
+		printf 'statistics:\n'
+		printf '  enabled: true\n'
+		printf '  interval: %s\n' "$SET_STATS_INTERVAL"
+		printf 'filters:\n'
+		printf '  - enabled: %s\n' "$(bool_yaml "$SET_FILTER_ADGUARD")"
+		printf '    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt\n'
+		printf '    name: AdGuard DNS filter\n'
+		printf '    id: 1\n'
+		printf '  - enabled: %s\n' "$(bool_yaml "$SET_FILTER_OISD")"
+		printf '    url: https://small.oisd.nl/domainswild\n'
+		printf '    name: OISD Blocklist Small\n'
+		printf '    id: 2\n'
+		printf '  - enabled: %s\n' "$(bool_yaml "$SET_FILTER_STEVENBLACK")"
+		printf '    url: https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts\n'
+		printf '    name: StevenBlack Hosts\n'
+		printf '    id: 3\n'
+		printf '  - enabled: %s\n' "$(bool_yaml "$SET_FILTER_URLHAUS")"
+		printf '    url: https://urlhaus.abuse.ch/downloads/hostfile/\n'
+		printf '    name: Abuse.ch URLhaus\n'
+		printf '    id: 4\n'
+		printf 'user_rules:\n'
+		if [ -r "$USER_RULES_FILE" ] && [ -s "$USER_RULES_FILE" ]; then
+			while IFS= read -r _r; do
+				_r=$(printf '%s' "$_r" | tr -d '\r')
+				[ -n "$_r" ] || continue
+				printf '  - %s\n' "$(yaml_sq "$_r")"
+			done < "$USER_RULES_FILE"
+		fi
+		printf 'log:\n'
+		printf '  file: %s\n' "$(yaml_sq "$LOG_FILE")"
+		printf '  max_size: 2\n'
+		printf '  max_backups: 1\n'
+		printf '  compress: false\n'
+		printf '  local_time: true\n'
+	} > "$_tmp"
+	chmod 0600 "$_tmp"
+	mv "$_tmp" "$YAML_FILE"
+}
+
+remove_postconf_block() {
+	[ -f "$POSTCONF_FILE" ] || return 0
+	_tmp="$POSTCONF_FILE.tmp.$$"
+	awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+		$0 == b { skip = 1; next }
+		$0 == e { skip = 0; next }
+		!skip { print }
+	' "$POSTCONF_FILE" > "$_tmp"
+	chmod 0755 "$_tmp"
+	mv "$_tmp" "$POSTCONF_FILE"
+}
+
+install_postconf_block() {
+	load_settings
+	_pdir=$(dirname "$POSTCONF_FILE")
+	mkdir -p "$_pdir"
+	_tmp="$POSTCONF_FILE.tmp.$$"
+	if [ -f "$POSTCONF_FILE" ]; then
+		awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+			$0 == b { skip = 1; next }
+			$0 == e { skip = 0; next }
+			!skip { print }
+		' "$POSTCONF_FILE" > "$_tmp"
+	else
+		printf '#!/bin/sh\n' > "$_tmp"
+	fi
+	{
+		printf '%s\n' "$BEGIN_MARK"
+		printf 'CONFIG="$1"\n'
+		printf '_agh_pid=$(cat %s 2>/dev/null || true)\n' "$PID_FILE"
+		printf 'if [ -f "$CONFIG" ] && [ -n "$_agh_pid" ] && kill -0 "$_agh_pid" 2>/dev/null; then\n'
+		if [ "$SET_DNS_MODE" = "direct" ]; then
+			printf '	awk '\''!/^port=/ { print }'\'' "$CONFIG" > "$CONFIG.magmucot" && mv "$CONFIG.magmucot" "$CONFIG"\n'
+			printf '	printf '\''port=5354\\n'\'' >> "$CONFIG"\n'
+		else
+			printf '	awk '\''!/^(no-resolv|server=127\\.0\\.0\\.1#5353|server=::1#5353|servers-file=)/ { print } /^servers-file=/ { print "# " $0 }'\'' "$CONFIG" > "$CONFIG.magmucot" && mv "$CONFIG.magmucot" "$CONFIG"\n'
+			printf '	printf '\''no-resolv\\nserver=127.0.0.1#5353\\n'\'' >> "$CONFIG"\n'
+			if [ "$SET_IPV6" = "1" ]; then
+				printf '	printf '\''server=::1#5353\\n'\'' >> "$CONFIG"\n'
+			fi
+		fi
+		printf 'fi\n'
+		printf '%s\n' "$END_MARK"
+	} >> "$_tmp"
+	chmod 0755 "$_tmp"
+	mv "$_tmp" "$POSTCONF_FILE"
+}
+
+agh_binary() {
+	_usb=$(detect_usb_root 2>/dev/null || true)
+	[ -n "$_usb" ] || return 1
+	_bin="$_usb/magmucot/pkg/adguardhome/AdGuardHome"
+	[ -x "$_bin" ] && [ ! -L "$_bin" ] || return 1
+	printf '%s\n' "$_bin"
+}
+
+agh_running_pid() {
+	[ -s "$PID_FILE" ] || return 1
+	IFS= read -r _p < "$PID_FILE" || return 1
+	case "$_p" in ''|*[!0-9]*) return 1 ;; esac
+	kill -0 "$_p" 2>/dev/null || return 1
+	if _bin=$(agh_binary 2>/dev/null); then
+		_exe=$(readlink "/proc/$_p/exe" 2>/dev/null || true)
+		_cmd=$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)
+		if [ "$_exe" = "$_bin" ]; then
+			printf '%s\n' "$_p"
+			return 0
+		fi
+		case "$_cmd" in
+			*"$_bin"*|*AdGuardHome*)
+				printf '%s\n' "$_p"
+				return 0
+				;;
+		esac
+		return 1
+	fi
+	printf '%s\n' "$_p"
+}
+
+probe_health() {
+	agh_running_pid >/dev/null 2>&1 || return 1
+	load_settings
+	_lan=$(get_lan_ip)
+	_code=$("$CURL_BIN" -sS --connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' \
+		"http://${_lan}:${SET_UI_PORT}/control/status" 2>/dev/null || echo 000)
+	case "$_code" in
+		200|302|401|403) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+restart_dnsmasq_safe() {
+	if [ -n "$SERVICE_BIN" ]; then
+		"$SERVICE_BIN" restart_dnsmasq >/dev/null 2>&1 || append_log "WARN: service restart_dnsmasq returned non-zero"
+	fi
+}
+
+stop_internal() {
+	if _p=$(agh_running_pid 2>/dev/null); then
+		kill -TERM "$_p" 2>/dev/null || true
+		_n=0
+		while [ "$_n" -lt 8 ]; do
+			kill -0 "$_p" 2>/dev/null || break
+			sleep 1
+			_n=$((_n + 1))
+		done
+		if kill -0 "$_p" 2>/dev/null; then
+			kill -KILL "$_p" 2>/dev/null || true
+		fi
+	fi
+	: > "$PID_FILE"
+	remove_postconf_block
+	restart_dnsmasq_safe
+	append_log "INFO: AdGuard Home stopped and dnsmasq restored"
+}
+
+start_internal() {
+	ensure_dirs
+	if agh_running_pid >/dev/null 2>&1; then
+		return 0
+	fi
+	_usb=$(detect_usb_root 2>/dev/null || true)
+	[ -n "$_usb" ] || fail "USB volume not mounted"
+	_bin=$(agh_binary) || fail "AdGuard Home binary not installed on USB"
+	_work="$_usb/magmucot/data/adguard"
+	mkdir -p "$_work"
+	write_yaml
+	env -i PATH="$PATH" "$_bin" -c "$YAML_FILE" -w "$_work" --no-check-update \
+		9>&- </dev/null >>"$LOG_FILE" 2>&1 &
+	echo "$!" > "$PID_FILE"
+	sleep 1
+	if ! agh_running_pid >/dev/null 2>&1; then
+		: > "$PID_FILE"
+		fail "AdGuard Home exited immediately; check $LOG_FILE"
+	fi
+	install_postconf_block
+	restart_dnsmasq_safe
+	rm -f "$ERR_FILE" 2>/dev/null || true
+	append_log "INFO: AdGuard Home started (mode=$SET_DNS_MODE, port=$SET_UI_PORT)"
+}
+
+notify_dns_error() {
+	_msg="$1"
+	for _nb in "$BIN_DIR/magmucot-notify" "$SCRIPT_DIR/magmucot-notify"; do
+		if [ -x "$_nb" ]; then
+			"$_nb" event dns_error "$_msg" >/dev/null 2>&1 || true
+			return 0
+		fi
+	done
+}
+
+cmd_watchdog() {
+	ensure_dirs
+	load_settings
+	if probe_health; then
+		rm -f "$ERR_FILE" 2>/dev/null || true
+		printf '{"ok":true,"healthy":true}\n'
+		return 0
+	fi
+	_now=$(date +%s)
+	_tmp="$RESTARTS_FILE.tmp.$$"
+	if [ -r "$RESTARTS_FILE" ]; then
+		awk -v now="$_now" '$1 ~ /^[0-9]+$/ && (now - $1) <= 300 { print $1 }' "$RESTARTS_FILE" > "$_tmp"
+	else
+		: > "$_tmp"
+	fi
+	_cnt=$(wc -l < "$_tmp" 2>/dev/null | awk '{print $1+0}')
+	if [ "$_cnt" -ge 3 ]; then
+		mv "$_tmp" "$RESTARTS_FILE"
+		stop_internal
+		_msg="Failover active: AdGuard Home failed 3 restarts in 300s; reverted to router DNS"
+		printf '%s\n' "$_msg" > "$ERR_FILE"
+		append_log "ERROR: $_msg"
+		notify_dns_error "$_msg"
+		printf '{"ok":false,"failover":true,"error":"%s"}\n' "$(json_esc "$_msg")"
+		return 1
+	fi
+	printf '%s\n' "$_now" >> "$_tmp"
+	mv "$_tmp" "$RESTARTS_FILE"
+	append_log "WARN: AdGuard Home unhealthy; restart attempt $((_cnt + 1))/3"
+	stop_internal
+	start_internal || true
+	if probe_health; then
+		rm -f "$ERR_FILE" 2>/dev/null || true
+		printf '{"ok":true,"restarted":true,"attempt":%s}\n' "$((_cnt + 1))"
+		return 0
+	fi
+	printf '{"ok":false,"restarted":false,"attempt":%s}\n' "$((_cnt + 1))"
+	return 1
+}
+
+cmd_status_json() {
+	ensure_dirs
+	load_settings
+	_lan=$(get_lan_ip)
+	_usb=$(detect_usb_root 2>/dev/null || true)
+	if agh_binary >/dev/null 2>&1; then _inst=true; else _inst=false; fi
+	_pid=0
+	_running=false
+	_ram=0
+	if _rp=$(agh_running_pid 2>/dev/null); then
+		_pid=$_rp
+		_running=true
+		if [ -r "/proc/$_pid/status" ]; then
+			_ram=$(awk '/^VmRSS:/ { print $2+0; exit }' "/proc/$_pid/status" 2>/dev/null || echo 0)
+		fi
+	fi
+	_failover=false
+	_err=
+	if [ -r "$ERR_FILE" ]; then
+		_err=$(cat "$ERR_FILE")
+		case "$_err" in *Failover*) _failover=true ;; esac
+	fi
+	_postconf=false
+	if [ -r "$POSTCONF_FILE" ] && grep -q "^${BEGIN_MARK}$" "$POSTCONF_FILE" 2>/dev/null; then
+		_postconf=true
+	fi
+	printf '{"ok":true,"installed":%s,"running":%s,"pid":%s,"ram_kb":%s,"dns_mode":"%s","ui_url":"http://%s:%s","ui_port":%s,"usb_path":"%s","postconf_active":%s,"failover_active":%s,"error":"%s"}\n' \
+		"$_inst" "$_running" "$_pid" "$_ram" "$(json_esc "$SET_DNS_MODE")" \
+		"$(json_esc "$_lan")" "$SET_UI_PORT" "$SET_UI_PORT" "$(json_esc "$_usb")" \
+		"$_postconf" "$_failover" "$(json_esc "$_err")"
+}
+
+cmd_get_config() {
+	ensure_dirs
+	load_settings
+	_rules=
+	if [ -r "$USER_RULES_FILE" ]; then
+		_rules=$(cat "$USER_RULES_FILE")
+	fi
+	printf '{"ok":true,"dns_mode":"%s","ui_port":%s,"upstream_dns":"%s","enable_dnssec":%s,"filter_adguard":%s,"filter_oisd":%s,"filter_stevenblack":%s,"filter_urlhaus":%s,"querylog_interval":"%s","stats_interval":"%s","protection_enabled":%s,"ipv6":%s,"user_rules":"%s"}\n' \
+		"$(json_esc "$SET_DNS_MODE")" "$SET_UI_PORT" "$(json_esc "$SET_UPSTREAMS")" \
+		"$(bool_yaml "$SET_DNSSEC")" "$(bool_yaml "$SET_FILTER_ADGUARD")" \
+		"$(bool_yaml "$SET_FILTER_OISD")" "$(bool_yaml "$SET_FILTER_STEVENBLACK")" \
+		"$(bool_yaml "$SET_FILTER_URLHAUS")" "$(json_esc "$SET_QUERYLOG_INTERVAL")" \
+		"$(json_esc "$SET_STATS_INTERVAL")" "$(bool_yaml "$SET_PROTECTION")" \
+		"$(bool_yaml "$SET_IPV6")" "$(json_esc "$_rules")"
+}
+
+apply_kv() {
+	_kv="$1"
+	case "$_kv" in
+		*=*) _k=${_kv%%=*}; _v=${_kv#*=} ;;
+		*) fail "invalid config parameter (expected key=value)" ;;
+	esac
+	_v=$(printf '%s' "$_v" | tr -d '\r')
+	case "$_k" in
+		dns_mode)
+			case "$_v" in upstream|direct) SET_DNS_MODE=$_v ;; *) fail "invalid dns_mode: $_v" ;; esac ;;
+		ui_port)
+			case "$_v" in ''|*[!0-9]*) fail "invalid ui_port" ;; esac
+			[ "$_v" -ge 1024 ] && [ "$_v" -le 65535 ] || fail "ui_port out of range (1024-65535)"
+			SET_UI_PORT=$_v
+			;;
+		upstream_dns)
+			[ -n "$_v" ] || fail "upstream_dns cannot be empty"
+			_old_ifs=$IFS
+			IFS=,
+			for _u in $_v; do
+				valid_upstream "$_u" || { IFS=$_old_ifs; fail "invalid upstream DNS: $_u"; }
+			done
+			IFS=$_old_ifs
+			SET_UPSTREAMS=$_v
+			;;
+		enable_dnssec)
+			case "$_v" in 0|1) SET_DNSSEC=$_v ;; *) fail "enable_dnssec must be 0 or 1" ;; esac ;;
+		filter_adguard)
+			case "$_v" in 0|1) SET_FILTER_ADGUARD=$_v ;; *) fail "filter_adguard must be 0 or 1" ;; esac ;;
+		filter_oisd)
+			case "$_v" in 0|1) SET_FILTER_OISD=$_v ;; *) fail "filter_oisd must be 0 or 1" ;; esac ;;
+		filter_stevenblack)
+			case "$_v" in 0|1) SET_FILTER_STEVENBLACK=$_v ;; *) fail "filter_stevenblack must be 0 or 1" ;; esac ;;
+		filter_urlhaus)
+			case "$_v" in 0|1) SET_FILTER_URLHAUS=$_v ;; *) fail "filter_urlhaus must be 0 or 1" ;; esac ;;
+		querylog_interval)
+			case "$_v" in 1h|6h|24h|168h|720h) SET_QUERYLOG_INTERVAL=$_v ;; *) fail "invalid querylog_interval" ;; esac ;;
+		stats_interval)
+			case "$_v" in 24h|168h|720h) SET_STATS_INTERVAL=$_v ;; *) fail "invalid stats_interval" ;; esac ;;
+		protection_enabled)
+			case "$_v" in 0|1) SET_PROTECTION=$_v ;; *) fail "protection_enabled must be 0 or 1" ;; esac ;;
+		ipv6)
+			case "$_v" in 0|1) SET_IPV6=$_v ;; *) fail "ipv6 must be 0 or 1" ;; esac ;;
+		user_rules)
+			# Accept escaped \n sequences in single-line k=v.
+			printf '%s\n' "$_v" | awk '{ gsub(/\\n/, "\n"); print }' > "$USER_RULES_FILE.tmp.$$"
+			chmod 0600 "$USER_RULES_FILE.tmp.$$"
+			mv "$USER_RULES_FILE.tmp.$$" "$USER_RULES_FILE"
+			;;
+		*)
+			fail "unknown config key: $_k"
+			;;
+	esac
+}
+
+cmd_set_config() {
+	ensure_dirs
+	load_settings
+	if [ "$#" -gt 0 ]; then
+		for _arg in "$@"; do
+			apply_kv "$_arg"
+		done
+	else
+		while IFS= read -r _line; do
+			[ -n "$_line" ] || continue
+			apply_kv "$_line"
+		done
+	fi
+	save_settings
+	write_yaml
+	if agh_running_pid >/dev/null 2>&1; then
+		stop_internal
+		start_internal
+	fi
+	printf '{"ok":true}\n'
+}
+
+cmd_cleanup_logs() {
+	ensure_dirs
+	_removed=0
+	if _usb=$(detect_usb_root 2>/dev/null); then
+		_qdir="$_usb/magmucot/data/adguard/data"
+		for _qf in "$_qdir"/querylog.json*; do
+			if [ -f "$_qf" ]; then
+				rm -f "$_qf"
+				_removed=$((_removed + 1))
+			fi
+		done
+	fi
+	if [ -f "$LOG_FILE" ]; then
+		: > "$LOG_FILE"
+	fi
+	append_log "INFO: cleaned logs (removed $_removed querylog files)"
+	printf '{"ok":true,"removed":%s}\n' "$_removed"
+}
+
+cmd_stats_json() {
+	load_settings
+	_lan=$(get_lan_ip)
+	_url="http://${_lan}:${SET_UI_PORT}/control/stats"
+	# Optional auth stored in api.conf (curl config syntax, mode 0600); never passed via argv.
+	if [ -r "$API_AUTH_FILE" ]; then
+		_resp=$("$CURL_BIN" -fsS --connect-timeout 2 --max-time 3 -K "$API_AUTH_FILE" "$_url" 2>/dev/null || true)
+		if [ -z "$_resp" ] && [ "$_lan" != "127.0.0.1" ]; then
+			_resp=$("$CURL_BIN" -fsS --connect-timeout 2 --max-time 3 -K "$API_AUTH_FILE" "http://127.0.0.1:${SET_UI_PORT}/control/stats" 2>/dev/null || true)
+		fi
+	else
+		_resp=$("$CURL_BIN" -fsS --connect-timeout 2 --max-time 3 "$_url" 2>/dev/null || true)
+		if [ -z "$_resp" ] && [ "$_lan" != "127.0.0.1" ]; then
+			_resp=$("$CURL_BIN" -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:${SET_UI_PORT}/control/stats" 2>/dev/null || true)
+		fi
+	fi
+	if [ -n "$_resp" ]; then
+		printf '%s\n' "$_resp"
+	else
+		printf '{"ok":false,"error":"AdGuard Home stats unavailable"}\n'
+		return 1
+	fi
+}
+
+cmd=${1:-status-json}
+if [ "$#" -gt 0 ]; then shift; fi
+
+case "$cmd" in
+	status-json)
+		cmd_status_json
+		exit 0
+		;;
+	get-config)
+		cmd_get_config
+		exit 0
+		;;
+	stats-json)
+		cmd_stats_json
+		exit 0
+		;;
+esac
+
+ensure_dirs
+exec 9>"$LOCK_FILE"
+flock -x 9
+
+case "$cmd" in
+	start) start_internal; cmd_status_json ;;
+	stop) stop_internal; cmd_status_json ;;
+	restart) stop_internal; start_internal; cmd_status_json ;;
+	watchdog) cmd_watchdog ;;
+	set-config) cmd_set_config "$@" ;;
+	cleanup-logs) cmd_cleanup_logs ;;
+	*) fail "usage: status-json | start | stop | restart | watchdog | get-config | set-config [k=v...] | cleanup-logs | stats-json" ;;
+esac

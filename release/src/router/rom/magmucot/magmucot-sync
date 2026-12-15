@@ -1,0 +1,680 @@
+#!/bin/sh
+# Magmucot Sync manager: Syncthing (USB-only config/DB, LAN-only GUI) + rclone.
+set -eu
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+CFG_DIR=${MAGMUCOT_CFG_DIR:-/jffs/configs/magmucot}
+RUN_DIR=${MAGMUCOT_RUN_DIR:-/var/run/magmucot}
+LOCK_FILE="$RUN_DIR/sync.lock"
+RCLONE_RUN_LOCK="$RUN_DIR/rclone-run.lock"
+
+SYNCTHING_PID="$RUN_DIR/syncthing.pid"
+SYNCTHING_LOG="$RUN_DIR/syncthing.log"
+DEFAULT_SYNCTHING_PORT=8384
+
+RCLONE_CFG_DIR="$CFG_DIR/rclone"
+RCLONE_CONF="$RCLONE_CFG_DIR/rclone.conf"
+RCLONE_JOBS="$RCLONE_CFG_DIR/jobs.conf"
+RCLONE_ERRORS="$RCLONE_CFG_DIR/errors.log"
+RCLONE_STATUS="$RUN_DIR/rclone-status.json"
+RCLONE_LOG="$RUN_DIR/rclone.log"
+RCLONE_ACTIVE_PID="$RUN_DIR/rclone-active.pid"
+RCLONE_ACTIVE_SRC="$RUN_DIR/rclone-active.src"
+MAX_ERRORS_LINES=20
+MAX_LOG_LINES=200
+
+fail() {
+	printf 'magmucot-sync: %s\n' "$*" >&2
+	exit 1
+}
+
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN {
+		for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+		ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
+		ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+	}
+	{
+		if (NR > 1) printf "\\n"
+		line = $0
+		gsub(/\\/, "\\\\", line)
+		gsub(/"/, "\\\"", line)
+		if (line ~ /[\001-\037]/) {
+			out = ""
+			len = length(line)
+			for (i = 1; i <= len; i++) {
+				c = substr(line, i, 1)
+				if (c in ctrl) out = out ctrl[c]
+				else out = out c
+			}
+			line = out
+		}
+		printf "%s", line
+	}'
+}
+
+redact_line() {
+	printf '%s' "${1:-}" | sed -E \
+		-e 's/([Bb]earer[[:space:]]+)[^[:space:]"'"'"']+/\1[REDACTED]/g' \
+		-e 's/((token|password|passwd|pass|secret|api_key|apikey|access_token|refresh_token|client_secret|authorization)[=:][[:space:]]*)[^[:space:]"&,;'"'"']+/\1[REDACTED]/Ig' 2>/dev/null || \
+	printf '%s' "${1:-}" | awk '
+	{
+		s = $0
+		gsub(/[Bb]earer[[:space:]]+[^[:space:]"'\'']+/, "Bearer [REDACTED]", s)
+		gsub(/(token|TOKEN|password|PASSWORD|passwd|secret|SECRET|api_key|access_token|refresh_token|client_secret)=[^[:space:]"&,;]+/, "[REDACTED]", s)
+		print s
+	}'
+}
+
+is_uint() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+strip_lz() {
+	v=${1:-0}
+	while [ "${v#0}" != "$v" ] && [ "$v" != "0" ]; do
+		v=${v#0}
+	done
+	printf '%s' "${v:-0}"
+}
+
+is_ipv4() {
+	printf '%s\n' "${1:-}" | awk -F. '
+		NF != 4 || NR != 1 || $1 == 0 || $1 >= 224 { exit 1 }
+		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1 }'
+}
+
+trim_file() {
+	tf_file=$1
+	tf_max=$2
+	[ -f "$tf_file" ] || return 0
+	tail -n "$tf_max" "$tf_file" > "$tf_file.tmp.$$" 2>/dev/null || return 0
+	mv -f "$tf_file.tmp.$$" "$tf_file"
+}
+
+detect_usb_root() {
+	if [ -n "${MAGMUCOT_USB_ROOT:-}" ]; then
+		case "$MAGMUCOT_USB_ROOT" in
+			*[[:cntrl:]]*|*/../*|*/..) return 0 ;;
+		esac
+		if [ -d "$MAGMUCOT_USB_ROOT" ]; then
+			printf '%s' "$MAGMUCOT_USB_ROOT"
+		fi
+		return 0
+	fi
+	[ -r /proc/mounts ] || return 0
+	awk '
+	{
+		mp = $2
+		gsub(/\\040/, " ", mp)
+		if (mp ~ /^\/tmp\/mnt\/[^\/]+$/ && $4 ~ /(^|,)rw(,|$)/) {
+			print mp
+		}
+	}' /proc/mounts | while IFS= read -r mp; do
+		if [ -d "$mp/magmucot" ]; then
+			printf '%s' "$mp"
+			return 0
+		fi
+	done | {
+		IFS= read -r found || true
+		if [ -n "${found:-}" ]; then
+			printf '%s' "$found"
+		else
+			awk '
+			{
+				mp = $2
+				gsub(/\\040/, " ", mp)
+				if (mp ~ /^\/tmp\/mnt\/[^\/]+$/ && $4 ~ /(^|,)rw(,|$)/) {
+					print mp
+					exit
+				}
+			}' /proc/mounts
+		fi
+	}
+}
+
+get_lan_ip() {
+	ip=$(nvram get lan_ipaddr 2>/dev/null || true)
+	if [ -n "$ip" ] && is_ipv4 "$ip"; then
+		printf '%s' "$ip"
+	fi
+}
+
+find_syncthing() {
+	usb=$(detect_usb_root)
+	if [ -n "$usb" ] && [ -x "$usb/magmucot/pkg/syncthing/syncthing" ]; then
+		printf '%s' "$usb/magmucot/pkg/syncthing/syncthing"
+		return 0
+	fi
+	if [ -x /opt/bin/syncthing ]; then
+		printf '%s' /opt/bin/syncthing
+		return 0
+	fi
+	return 1
+}
+
+find_rclone() {
+	usb=$(detect_usb_root)
+	if [ -n "$usb" ] && [ -x "$usb/magmucot/pkg/rclone/rclone" ]; then
+		printf '%s' "$usb/magmucot/pkg/rclone/rclone"
+		return 0
+	fi
+	if [ -x /opt/bin/rclone ]; then
+		printf '%s' /opt/bin/rclone
+		return 0
+	fi
+	return 1
+}
+
+pid_alive_match() {
+	pm_pid=${1:-}
+	pm_pat=${2:-}
+	is_uint "$pm_pid" || return 1
+	[ -d "/proc/$pm_pid" ] || return 1
+	if [ -r "/proc/$pm_pid/cmdline" ]; then
+		pm_cmd=$(tr '\000' ' ' < "/proc/$pm_pid/cmdline" 2>/dev/null || true)
+		case "$pm_cmd" in
+			*"$pm_pat"*) return 0 ;;
+		esac
+	fi
+	pm_exe=$(readlink "/proc/$pm_pid/exe" 2>/dev/null || true)
+	case "$pm_exe" in
+		*"$pm_pat"*) return 0 ;;
+	esac
+	return 1
+}
+
+syncthing_running() {
+	[ -s "$SYNCTHING_PID" ] || return 1
+	read -r st_pid < "$SYNCTHING_PID" || return 1
+	pid_alive_match "$st_pid" "syncthing"
+}
+
+rclone_running() {
+	[ -s "$RCLONE_ACTIVE_PID" ] || return 1
+	read -r rc_pid < "$RCLONE_ACTIVE_PID" || return 1
+	pid_alive_match "$rc_pid" "rclone"
+}
+
+syncthing_home() {
+	usb=$(detect_usb_root)
+	[ -n "$usb" ] || return 1
+	printf '%s' "$usb/magmucot/data/syncthing"
+}
+
+syncthing_port() {
+	p=$DEFAULT_SYNCTHING_PORT
+	if home=$(syncthing_home 2>/dev/null) && [ -s "$home/port" ]; then
+		read -r rp < "$home/port" || rp=""
+		if is_uint "$rp"; then
+			rp=$(strip_lz "$rp")
+			if [ "$rp" -ge 1024 ] && [ "$rp" -le 65535 ]; then
+				p=$rp
+			fi
+		fi
+	fi
+	printf '%s' "$p"
+}
+
+cmd_syncthing_stop() {
+	if [ -s "$SYNCTHING_PID" ]; then
+		read -r st_pid < "$SYNCTHING_PID" || st_pid=""
+		if pid_alive_match "$st_pid" "syncthing"; then
+			kill -TERM "$st_pid" 2>/dev/null || true
+			for _n in 1 2 3 4 5; do
+				pid_alive_match "$st_pid" "syncthing" || break
+				sleep 1
+			done
+			if pid_alive_match "$st_pid" "syncthing"; then
+				kill -KILL "$st_pid" 2>/dev/null || true
+			fi
+		fi
+	fi
+	: > "$SYNCTHING_PID"
+	rm -f "$RUN_DIR/syncthing.home"
+	trim_file "$SYNCTHING_LOG" "$MAX_LOG_LINES"
+}
+
+cmd_syncthing_start() {
+	usb=$(detect_usb_root)
+	[ -n "$usb" ] && [ -d "$usb" ] || fail "USB storage must be mounted for Syncthing"
+	home="$usb/magmucot/data/syncthing"
+	st_bin=$(find_syncthing || true)
+	[ -n "$st_bin" ] || fail "syncthing not installed"
+	ip=$(get_lan_ip)
+	[ -n "$ip" ] || fail "LAN address unavailable"
+	if syncthing_running; then
+		cmd_syncthing_status
+		return 0
+	fi
+	mkdir -p "$home"
+	chmod 700 "$home"
+	port=$(syncthing_port)
+	printf '%s\n' "$home" > "$RUN_DIR/syncthing.home"
+	"$st_bin" serve --home="$home" --gui-address="$ip:$port" --no-browser --no-upgrade \
+		9>&- </dev/null >>"$SYNCTHING_LOG" 2>&1 &
+	s_pid=$!
+	printf '%s\n' "$s_pid" > "$SYNCTHING_PID"
+	sleep 1
+	if ! syncthing_running; then
+		: > "$SYNCTHING_PID"
+		rm -f "$RUN_DIR/syncthing.home"
+		trim_file "$SYNCTHING_LOG" "$MAX_LOG_LINES"
+		fail "syncthing failed to start, check logs"
+	fi
+	trim_file "$SYNCTHING_LOG" "$MAX_LOG_LINES"
+	cmd_syncthing_status
+}
+
+cmd_syncthing_status() {
+	usb=$(detect_usb_root)
+	usb_ok=false
+	home=""
+	if [ -n "$usb" ] && [ -d "$usb" ]; then
+		usb_ok=true
+		home="$usb/magmucot/data/syncthing"
+	fi
+	st_inst=false
+	find_syncthing >/dev/null 2>&1 && st_inst=true
+	st_run=false
+	st_pid=0
+	if syncthing_running; then
+		st_run=true
+		read -r st_pid < "$SYNCTHING_PID" || st_pid=0
+	fi
+	ip=$(get_lan_ip)
+	port=$(syncthing_port)
+	url=""
+	if [ -n "$ip" ]; then
+		url="http://$ip:$port"
+	fi
+	printf '{"installed":%s,"running":%s,"pid":%s,"lan_ip":"%s","port":%s,"url":"%s","home":"%s","usb_mounted":%s}\n' \
+		"$st_inst" "$st_run" "$st_pid" "$(json_esc "$ip")" "$port" "$(json_esc "$url")" "$(json_esc "$home")" "$usb_ok"
+}
+
+cmd_syncthing_set_port() {
+	new_port=${1:-}
+	is_uint "$new_port" || fail "invalid port"
+	new_port=$(strip_lz "$new_port")
+	if [ "$new_port" -lt 1024 ] || [ "$new_port" -gt 65535 ]; then
+		fail "port must be 1024..65535"
+	fi
+	usb=$(detect_usb_root)
+	[ -n "$usb" ] && [ -d "$usb" ] || fail "USB storage must be mounted to store Syncthing settings"
+	home="$usb/magmucot/data/syncthing"
+	mkdir -p "$home"
+	chmod 700 "$home"
+	printf '%s\n' "$new_port" > "$home/port.tmp.$$"
+	mv -f "$home/port.tmp.$$" "$home/port"
+	if syncthing_running; then
+		cmd_syncthing_stop
+		cmd_syncthing_start >/dev/null
+	fi
+	cmd_syncthing_status
+}
+
+validate_job_id() {
+	case "${1:-}" in
+		''|*[!A-Za-z0-9_-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 32 ]
+}
+
+validate_rclone_source() {
+	src=${1:-}
+	case "$src" in
+		''|*[[:cntrl:]]*|*\|*|*\\*) fail "invalid source_path" ;;
+	esac
+	case "/$src/" in
+		*/../*|*/./*) fail "source_path must not contain traversal segments" ;;
+	esac
+	case "$src" in
+		/|/jffs|/jffs/*|/etc|/etc/*) fail "forbidden source_path" ;;
+		/tmp/mnt/*/*) ;;
+		*) fail "source_path must be under /tmp/mnt/VOLUME/FOLDER" ;;
+	esac
+	# Strip a single trailing slash only if present beyond volume/folder.
+	case "$src" in
+		*/) src=${src%/} ;;
+	esac
+	case "$src" in
+		/tmp/mnt/*/*) ;;
+		*) fail "source_path must be under /tmp/mnt/VOLUME/FOLDER" ;;
+	esac
+	rest=${src#/tmp/mnt/}
+	vol_name=${rest%%/*}
+	sub_path=${rest#*/}
+	[ -n "$vol_name" ] && [ -n "$sub_path" ] || fail "source_path must be under /tmp/mnt/VOLUME/FOLDER"
+	volume="/tmp/mnt/$vol_name"
+	[ ! -L /tmp/mnt ] || fail "invalid mount root"
+	[ ! -L "$volume" ] && [ "$(readlink -f "$volume" 2>/dev/null || true)" = "$volume" ] || fail "invalid volume"
+	awk -v dir="$volume" '{ gsub(/\\040/, " ", $2); if ($2 == dir) found=1 } END { exit !found }' /proc/mounts ||
+		fail "USB volume is not mounted"
+	# Verify no path component below volume is a symlink.
+	cur="$volume"
+	old_ifs=$IFS
+	IFS='/'
+	for seg in $sub_path; do
+		[ -n "$seg" ] || { IFS=$old_ifs; fail "invalid source_path segment"; }
+		cur="$cur/$seg"
+		if [ -L "$cur" ]; then
+			IFS=$old_ifs
+			fail "source_path must not traverse symlinks"
+		fi
+	done
+	IFS=$old_ifs
+	[ -d "$src" ] || fail "source_path directory does not exist"
+	[ "$(readlink -f "$src" 2>/dev/null || true)" = "$src" ] || fail "invalid source_path"
+}
+
+validate_rclone_dest() {
+	dst=${1:-}
+	case "$dst" in
+		''|-*|*[[:cntrl:]]*|*\|*|*\;*|*\&*|*\`*|*\$*|*\"*|*\'*) return 1 ;;
+	esac
+	case "$dst" in
+		*:*) ;;
+		*) return 1 ;;
+	esac
+	rem=${dst%%:*}
+	path_part=${dst#*:}
+	case "$rem" in
+		''|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	case "/$path_part/" in
+		*/../*) return 1 ;;
+	esac
+	return 0
+}
+
+validate_cron() {
+	cr=${1:-}
+	case "$cr" in
+		''|manual|-) return 0 ;;
+	esac
+	printf '%s\n' "$cr" | awk '
+		NF != 5 || NR != 1 { exit 1 }
+		{ for (i = 1; i <= 5; i++) if ($i !~ /^[0-9*\/,-]+$/) exit 1 }'
+}
+
+record_rclone_status() {
+	rs_id=$1
+	rs_st=$2
+	rs_rc=$3
+	rs_err=$(redact_line "${4:-}")
+	rs_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+	printf '{"timestamp":"%s","job_id":"%s","status":"%s","exit_code":%s,"error":"%s"}\n' \
+		"$rs_ts" "$(json_esc "$rs_id")" "$(json_esc "$rs_st")" "$rs_rc" "$(json_esc "$rs_err")" \
+		> "$RCLONE_STATUS.tmp.$$"
+	mv -f "$RCLONE_STATUS.tmp.$$" "$RCLONE_STATUS"
+	if [ "$rs_st" != "ok" ]; then
+		mkdir -p "$RCLONE_CFG_DIR"
+		chmod 700 "$RCLONE_CFG_DIR"
+		printf '%s [%s] exit=%s %s\n' "$rs_ts" "$rs_id" "$rs_rc" "$rs_err" >> "$RCLONE_ERRORS"
+		trim_file "$RCLONE_ERRORS" "$MAX_ERRORS_LINES"
+	fi
+}
+
+cmd_rclone_add_job() {
+	[ "$#" -ge 4 ] || fail "usage: rclone-add-job <id> <source_path> <remote_dest> <schedule_cron> [bwlimit_kbps] [enabled]"
+	j_id=$1
+	j_src=$2
+	j_dst=$3
+	j_cron=$4
+	j_bw=${5:-0}
+	j_en=${6:-1}
+
+	validate_job_id "$j_id" || fail "invalid job id"
+	validate_rclone_source "$j_src"
+	case "$j_src" in */) j_src=${j_src%/} ;; esac
+	validate_rclone_dest "$j_dst" || fail "invalid remote_dest"
+	validate_cron "$j_cron" || fail "invalid schedule_cron"
+	is_uint "$j_bw" || fail "invalid bwlimit_kbps"
+	j_bw=$(strip_lz "$j_bw")
+	[ "${#j_bw}" -le 8 ] || fail "bwlimit_kbps out of range"
+	case "$j_en" in 0|1) ;; *) fail "enabled must be 0 or 1" ;; esac
+
+	mkdir -p "$RCLONE_CFG_DIR"
+	chmod 700 "$RCLONE_CFG_DIR"
+	if [ -f "$RCLONE_CONF" ]; then
+		chmod 600 "$RCLONE_CONF"
+	fi
+
+	tmp_jobs="$RCLONE_JOBS.tmp.$$"
+	: > "$tmp_jobs"
+	if [ -f "$RCLONE_JOBS" ]; then
+		awk -F'|' -v id="$j_id" '$1 != id && NF >= 6 { print }' "$RCLONE_JOBS" >> "$tmp_jobs" || true
+	fi
+	printf '%s|%s|%s|%s|%s|%s\n' "$j_id" "$j_src" "$j_dst" "$j_cron" "$j_bw" "$j_en" >> "$tmp_jobs"
+	chmod 600 "$tmp_jobs"
+	mv -f "$tmp_jobs" "$RCLONE_JOBS"
+
+	if command -v cru >/dev/null 2>&1; then
+		if [ "$j_en" = "1" ] && [ -n "$j_cron" ] && [ "$j_cron" != "manual" ] && [ "$j_cron" != "-" ]; then
+			cru a "magmucot_rclone_$j_id" "$j_cron /usr/sbin/magmucot-sync rclone-run $j_id" >/dev/null 2>&1 || true
+		else
+			cru d "magmucot_rclone_$j_id" >/dev/null 2>&1 || true
+		fi
+	fi
+	printf '{"ok":true,"id":"%s","enabled":%s}\n' "$(json_esc "$j_id")" "$([ "$j_en" = "1" ] && printf 'true' || printf 'false')"
+}
+
+cmd_rclone_del_job() {
+	j_id=${1:-}
+	validate_job_id "$j_id" || fail "invalid job id"
+	if [ -f "$RCLONE_JOBS" ]; then
+		tmp_jobs="$RCLONE_JOBS.tmp.$$"
+		awk -F'|' -v id="$j_id" '$1 != id && NF >= 6 { print }' "$RCLONE_JOBS" > "$tmp_jobs" || true
+		chmod 600 "$tmp_jobs"
+		mv -f "$tmp_jobs" "$RCLONE_JOBS"
+	fi
+	if command -v cru >/dev/null 2>&1; then
+		cru d "magmucot_rclone_$j_id" >/dev/null 2>&1 || true
+	fi
+	printf '{"ok":true,"deleted":"%s"}\n' "$(json_esc "$j_id")"
+}
+
+cmd_rclone_run() {
+	j_id=${1:-}
+	validate_job_id "$j_id" || fail "invalid job id"
+	[ -s "$RCLONE_JOBS" ] || fail "no rclone jobs configured"
+	job_line=$(awk -F'|' -v id="$j_id" '$1 == id { print; exit }' "$RCLONE_JOBS")
+	[ -n "$job_line" ] || fail "job not found: $j_id"
+	IFS='|' read -r _id j_src j_dst _cron j_bw _en <<EOF
+$job_line
+EOF
+	validate_rclone_source "$j_src"
+	validate_rclone_dest "$j_dst" || fail "invalid remote_dest"
+	is_uint "$j_bw" || fail "invalid bwlimit_kbps"
+	j_bw=$(strip_lz "$j_bw")
+	rc_bin=$(find_rclone || true)
+	[ -n "$rc_bin" ] || { record_rclone_status "$j_id" "error" 127 "rclone not installed"; fail "rclone not installed"; }
+	[ -s "$RCLONE_CONF" ] || { record_rclone_status "$j_id" "error" 1 "rclone.conf missing"; fail "rclone.conf missing"; }
+	chmod 600 "$RCLONE_CONF"
+
+	exec 8>"$RCLONE_RUN_LOCK"
+	if ! flock -n 8; then
+		record_rclone_status "$j_id" "error" 1 "another rclone job is running"
+		fail "another rclone job is running"
+	fi
+
+	# Allow only --config, --log-file, and optional --bwlimit.
+	set -- copy --config "$RCLONE_CONF" --log-file "$RCLONE_LOG"
+	if [ "$j_bw" -gt 0 ]; then
+		set -- "$@" --bwlimit "${j_bw}k"
+	fi
+	set -- "$@" -- "$j_src" "$j_dst"
+
+	printf '%s\n' "$j_src" > "$RCLONE_ACTIVE_SRC"
+	trap 'rm -f "$RCLONE_ACTIVE_PID" "$RCLONE_ACTIVE_SRC"' EXIT INT TERM
+	"$rc_bin" "$@" 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+	r_pid=$!
+	printf '%s\n' "$r_pid" > "$RCLONE_ACTIVE_PID"
+	rc=0
+	wait "$r_pid" 2>/dev/null || rc=$?
+	rm -f "$RCLONE_ACTIVE_PID" "$RCLONE_ACTIVE_SRC"
+	trim_file "$RCLONE_LOG" "$MAX_LOG_LINES"
+	if [ "$rc" -eq 0 ]; then
+		record_rclone_status "$j_id" "ok" 0 ""
+		printf '{"ok":true,"job_id":"%s","exit_code":0}\n' "$(json_esc "$j_id")"
+	else
+		last_err=$(tail -n 5 "$RCLONE_LOG" 2>/dev/null | grep -i -m 1 'error\|failed' || tail -n 1 "$RCLONE_LOG" 2>/dev/null || true)
+		record_rclone_status "$j_id" "error" "$rc" "${last_err:-rclone exited $rc}"
+		fail "rclone job $j_id failed (exit $rc)"
+	fi
+}
+
+cmd_rclone_list_remotes() {
+	rc_inst=false
+	rc_bin=$(find_rclone || true)
+	[ -n "$rc_bin" ] && rc_inst=true
+	rc_cfg=false
+	[ -s "$RCLONE_CONF" ] && rc_cfg=true
+	if [ "$rc_inst" = false ] || [ "$rc_cfg" = false ]; then
+		printf '{"installed":%s,"configured":%s,"remotes":[]}\n' "$rc_inst" "$rc_cfg"
+		return 0
+	fi
+	chmod 600 "$RCLONE_CONF"
+	rem_json=$("$rc_bin" listremotes --config "$RCLONE_CONF" 2>/dev/null | awk '
+		function esc(s) {
+			gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\r/, "", s); return s
+		}
+		BEGIN { print "["; n = 0 }
+		{
+			sub(/\r$/, "", $0)
+			if ($0 != "") {
+				if (n > 0) printf ", "
+				printf "\"%s\"", esc($0)
+				n++
+			}
+		}
+		END { print "]" }' || printf '[]')
+	printf '{"installed":true,"configured":true,"remotes":%s}\n' "$rem_json"
+}
+
+jobs_json() {
+	if [ ! -s "$RCLONE_JOBS" ]; then
+		printf '[]'
+		return 0
+	fi
+	awk -F'|' '
+	function esc(s) {
+		gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/\r/, "", s); return s
+	}
+	BEGIN { print "["; n = 0 }
+	NF >= 6 && $1 != "" {
+		if (n > 0) printf ",\n"
+		en = ($6 == "1") ? "true" : "false"
+		bw = ($5 ~ /^[0-9]+$/) ? $5 : "0"
+		printf "  {\"id\":\"%s\",\"source_path\":\"%s\",\"remote_dest\":\"%s\",\"schedule_cron\":\"%s\",\"bwlimit_kbps\":%s,\"enabled\":%s}", \
+			esc($1), esc($2), esc($3), esc($4), bw, en
+		n++
+	}
+	END { if (n > 0) print ""; print "]" }' "$RCLONE_JOBS"
+}
+
+cmd_status_json() {
+	usb=$(detect_usb_root)
+	usb_ok=false
+	[ -n "$usb" ] && [ -d "$usb" ] && usb_ok=true
+	st_json=$(cmd_syncthing_status)
+	rc_inst=false
+	find_rclone >/dev/null 2>&1 && rc_inst=true
+	rc_cfg=false
+	[ -s "$RCLONE_CONF" ] && rc_cfg=true
+	rc_run=false
+	rclone_running && rc_run=true
+	j_json=$(jobs_json)
+	last_st="null"
+	if [ -s "$RCLONE_STATUS" ]; then
+		last_st=$(cat "$RCLONE_STATUS")
+	fi
+	printf '{"usb_mounted":%s,"usb_root":"%s","syncthing":%s,"rclone":{"installed":%s,"configured":%s,"running":%s,"jobs":%s,"last_status":%s}}\n' \
+		"$usb_ok" "$(json_esc "$usb")" "$st_json" "$rc_inst" "$rc_cfg" "$rc_run" "$j_json" "$last_st"
+}
+
+cmd_logs() {
+	target=${1:-rclone}
+	case "$target" in
+		rclone) lf="$RCLONE_LOG" ;;
+		syncthing) lf="$SYNCTHING_LOG" ;;
+		errors) lf="$RCLONE_ERRORS" ;;
+		*) fail "expected rclone, syncthing, or errors" ;;
+	esac
+	if [ -f "$lf" ]; then
+		if [ "$target" != "errors" ]; then
+			trim_file "$lf" "$MAX_LOG_LINES"
+		fi
+		tail -n 100 "$lf" | while IFS= read -r line || [ -n "$line" ]; do
+			redact_line "$line"
+			printf '\n'
+		done
+	fi
+}
+
+cmd_unmount() {
+	mnt_arg=${1:-}
+	[ -n "$mnt_arg" ] || exit 0
+	mnt_real=$(readlink -f "$mnt_arg" 2>/dev/null || printf '%s' "$mnt_arg")
+	if [ -s "$RUN_DIR/syncthing.home" ]; then
+		read -r cur_home < "$RUN_DIR/syncthing.home" || cur_home=""
+		case "$cur_home" in
+			"$mnt_real"|"$mnt_real"/*) cmd_syncthing_stop ;;
+		esac
+	elif syncthing_running; then
+		usb=$(detect_usb_root)
+		case "$usb" in
+			"$mnt_real"|"$mnt_real"/*) cmd_syncthing_stop ;;
+		esac
+	fi
+	if [ -s "$RCLONE_ACTIVE_SRC" ] && rclone_running; then
+		read -r act_src < "$RCLONE_ACTIVE_SRC" || act_src=""
+		case "$act_src" in
+			"$mnt_real"|"$mnt_real"/*)
+				read -r r_pid < "$RCLONE_ACTIVE_PID" || r_pid=""
+				if pid_alive_match "$r_pid" "rclone"; then
+					kill -TERM "$r_pid" 2>/dev/null || true
+					for _n in 1 2 3 4 5; do
+						pid_alive_match "$r_pid" "rclone" || break
+						sleep 1
+					done
+					if pid_alive_match "$r_pid" "rclone"; then
+						kill -KILL "$r_pid" 2>/dev/null || true
+					fi
+				fi
+				rm -f "$RCLONE_ACTIVE_PID" "$RCLONE_ACTIVE_SRC"
+				;;
+		esac
+	fi
+}
+
+mkdir -p "$RUN_DIR"
+action=${1:-}
+# rclone-run uses its own non-blocking transfer lock so status/unmount stay responsive.
+if [ "$action" = "rclone-run" ]; then
+	shift
+	cmd_rclone_run "$@"
+	exit 0
+fi
+
+exec 9>"$LOCK_FILE"
+flock -x 9
+
+case "$action" in
+	syncthing-start) cmd_syncthing_start ;;
+	syncthing-stop) cmd_syncthing_stop; printf '{"running":false}\n' ;;
+	syncthing-status) cmd_syncthing_status ;;
+	syncthing-set-port) shift; cmd_syncthing_set_port "$@" ;;
+	rclone-add-job) shift; cmd_rclone_add_job "$@" ;;
+	rclone-del-job) shift; cmd_rclone_del_job "$@" ;;
+	rclone-list-remotes) cmd_rclone_list_remotes ;;
+	status-json) cmd_status_json ;;
+	logs) shift; cmd_logs "$@" ;;
+	unmount) shift; cmd_unmount "$@" ;;
+	*) fail "usage: status-json | syncthing-start | syncthing-stop | syncthing-status | syncthing-set-port <port> | rclone-add-job <id> <src> <dest> <cron> [bwlimit] [enabled] | rclone-del-job <id> | rclone-run <id> | rclone-list-remotes | logs [rclone|syncthing|errors] | unmount <mnt>" ;;
+esac

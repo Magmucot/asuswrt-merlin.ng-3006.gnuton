@@ -543,6 +543,14 @@ extern int gen_ddns_hostname(char *ddns_hostname, int len);
 extern int check_model_name(void);
 extern char *pwenc(char *input, char *output, int len);
 #endif
+#ifdef RTBE58U
+extern void do_magmucot_api_post(char *url, FILE *stream, int len, char *boundary);
+extern void do_magmucot_api_cgi(char *url, FILE *stream);
+extern void do_magmucot_speed_post(char *url, FILE *stream, int len, char *boundary);
+extern void do_magmucot_speed_cgi(char *url, FILE *stream);
+extern void do_magmucot_upload_post(char *url, FILE *stream, int len, char *boundary);
+extern void do_magmucot_upload_cgi(char *url, FILE *stream);
+#endif
 
 #if defined(RTCONFIG_IFTTT) || defined(RTCONFIG_ALEXA) || defined(RTCONFIG_GOOGLE_ASST)
 extern char ifttt_stoken[128];

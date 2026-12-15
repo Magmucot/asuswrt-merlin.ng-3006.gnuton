@@ -1,0 +1,1988 @@
+#!/bin/sh
+# Magmucot Service Center core manager for ASUS RT-BE58U (3006 line).
+set -eu
+_ORIG_PATH=${PATH:-}
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+if [ -z "${GATEWAY_INTERFACE:-}" ] && ! command -v awk >/dev/null 2>&1; then
+	PATH="${PATH}${_ORIG_PATH:+:$_ORIG_PATH}"
+fi
+umask 077
+
+case "$0" in
+	*/*) _sdir=${0%/*} ;;
+	*) _sdir=. ;;
+esac
+SCRIPT_DIR=$(CDPATH= cd -- "$_sdir" && pwd)
+
+# Honor test/isolated overrides only outside CGI context.
+if [ -z "${GATEWAY_INTERFACE:-}" ]; then
+	CFG_DIR=${MAGMUCOT_CFG_DIR:-/jffs/configs/magmucot}
+	RUN_DIR=${MAGMUCOT_RUN_DIR:-/var/run/magmucot}
+	CATALOG_FILE=${MAGMUCOT_CATALOG:-}
+	MOUNTS_FILE=${MAGMUCOT_MOUNTS:-/proc/mounts}
+	MEMINFO_FILE=${MAGMUCOT_MEMINFO:-/proc/meminfo}
+	USB_ROOT_OVERRIDE=${MAGMUCOT_USB_ROOT:-}
+	USB_ROOT_OVERRIDE_SET=${MAGMUCOT_USB_ROOT+1}
+	BIN_DIR=${MAGMUCOT_BIN_DIR:-/usr/sbin}
+	OPT_DIR=${MAGMUCOT_OPT_DIR:-/opt}
+	OPKG_BIN=${MAGMUCOT_OPKG:-/opt/bin/opkg}
+	NVRAM_BIN=${MAGMUCOT_NVRAM:-nvram}
+	CURL_BIN=${MAGMUCOT_CURL:-curl}
+	ARCH_OVERRIDE=${MAGMUCOT_ARCH:-}
+	AWG_ADDON=${MAGMUCOT_AWG_ADDON:-/jffs/addons/amneziawg/amneziawg.sh}
+	AWG_BUILTIN=${MAGMUCOT_AWG_BUILTIN:-/usr/sbin/awg}
+	ALLOW_TEST_HTTP=${MAGMUCOT_TEST_HTTP:-0}
+else
+	CFG_DIR=/jffs/configs/magmucot
+	RUN_DIR=/var/run/magmucot
+	CATALOG_FILE=
+	MOUNTS_FILE=/proc/mounts
+	MEMINFO_FILE=/proc/meminfo
+	USB_ROOT_OVERRIDE=
+	USB_ROOT_OVERRIDE_SET=
+	BIN_DIR=/usr/sbin
+	OPT_DIR=/opt
+	OPKG_BIN=/opt/bin/opkg
+	NVRAM_BIN=nvram
+	CURL_BIN=curl
+	ARCH_OVERRIDE=
+	AWG_ADDON=/jffs/addons/amneziawg/amneziawg.sh
+	AWG_BUILTIN=/usr/sbin/awg
+	ALLOW_TEST_HTTP=0
+fi
+
+if [ -z "$CATALOG_FILE" ]; then
+	for _c in /usr/share/magmucot/catalog.json /etc/magmucot/catalog.json "$SCRIPT_DIR/catalog.json"; do
+		if [ -r "$_c" ]; then
+			CATALOG_FILE=$_c
+			break
+		fi
+	done
+fi
+if [ -z "$CATALOG_FILE" ]; then
+	CATALOG_FILE="$SCRIPT_DIR/catalog.json"
+fi
+
+LOG_FILE="$RUN_DIR/svc.log"
+AUTOSTART_FILE="$CFG_DIR/autostart.conf"
+BACKUP_DIR="$CFG_DIR/backups"
+JOBS_DIR="$RUN_DIR/jobs"
+STATE_DIR="$RUN_DIR/state"
+UPDATING_DIR="$RUN_DIR/updating"
+
+PKG_ALLOWLIST="adguardhome amneziawg librespeed vnstat syncthing rclone tailscale netbird usb-webdav threat-guard notify-hub"
+USB_START_ORDER="adguardhome usb-webdav syncthing vnstat tailscale netbird amneziawg"
+USB_STOP_ORDER="amneziawg netbird tailscale vnstat syncthing usb-webdav adguardhome"
+
+json_esc() {
+	printf '%s' "${1:-}" | awk '
+	BEGIN { first = 1 }
+	{
+		if (!first) printf "\\n"
+		first = 0
+		s = $0
+		gsub(/\\/, "\\\\", s)
+		gsub(/"/, "\\\"", s)
+		gsub(/\r/, "\\r", s)
+		gsub(/\t/, "\\t", s)
+		gsub(/[\001-\010\013\014\016-\037]/, "", s)
+		printf "%s", s
+	}'
+}
+
+ensure_dirs() {
+	mkdir -p "$CFG_DIR" "$RUN_DIR" "$JOBS_DIR" "$STATE_DIR" "$UPDATING_DIR"
+	chmod 0700 "$CFG_DIR" "$RUN_DIR" "$JOBS_DIR" "$STATE_DIR" "$UPDATING_DIR" 2>/dev/null || true
+}
+
+cap_log_file() {
+	_clf="$1"
+	[ -f "$_clf" ] || return 0
+	_cl=$(wc -l < "$_clf" 2>/dev/null | awk '{print $1+0}')
+	if [ "${_cl:-0}" -gt 200 ]; then
+		tail -n 200 "$_clf" > "$_clf.tmp.$$" && mv "$_clf.tmp.$$" "$_clf"
+		chmod 0600 "$_clf" 2>/dev/null || true
+	fi
+}
+
+cap_all_run_logs() {
+	for _rl in "$RUN_DIR"/*.log; do
+		[ -f "$_rl" ] || continue
+		cap_log_file "$_rl"
+	done
+}
+
+append_log() {
+	ensure_dirs
+	_ts=$(date '+%Y-%m-%d %H:%M:%S')
+	printf '%s %s\n' "$_ts" "$*" >> "$LOG_FILE"
+	chmod 0600 "$LOG_FILE" 2>/dev/null || true
+	cap_log_file "$LOG_FILE"
+}
+
+fail() {
+	_msg="$*"
+	append_log "ERROR: $_msg" 2>/dev/null || true
+	printf 'magmucot-svc: %s\n' "$_msg" >&2
+	exit 1
+}
+
+valid_pkg_id() {
+	case "${1:-}" in
+		adguardhome|amneziawg|librespeed|vnstat|syncthing|rclone|tailscale|netbird|usb-webdav|threat-guard|notify-hub)
+			return 0 ;;
+		*)
+			return 1 ;;
+	esac
+}
+
+require_pkg_id() {
+	valid_pkg_id "${1:-}" || fail "unsupported package id: ${1:-}"
+}
+
+valid_job_id() {
+	case "${1:-}" in
+		''|*[!a-z0-9_-]*) return 1 ;;
+		*) [ "${#1}" -le 96 ] ;;
+	esac
+}
+
+redact_secrets() {
+	awk '
+	function mask_kv(line, key,    re, out, pos, valstart, rest, ch, i) {
+		# Mask key=value, key: value, "key":"value" case-insensitively.
+		out = ""
+		rest = line
+		while (length(rest) > 0) {
+			low = tolower(rest)
+			pos = index(low, key)
+			if (pos == 0) {
+				out = out rest
+				break
+			}
+			# Ensure boundary before key (start or non-alnum)
+			ok_prev = 1
+			if (pos > 1) {
+				pc = substr(low, pos - 1, 1)
+				if (pc ~ /[a-z0-9]/) ok_prev = 0
+			}
+			after = substr(rest, pos + length(key))
+			if (ok_prev && after ~ /^["'\'']?[[:space:]]*[:=][[:space:]]*/) {
+				out = out substr(rest, 1, pos + length(key) - 1)
+				match(after, /^["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?/)
+				out = out substr(after, 1, RLENGTH) "[REDACTED]"
+				after = substr(after, RLENGTH + 1)
+				match(after, /^[^[:space:]"'\'',;&]+/)
+				if (RLENGTH > 0) after = substr(after, RLENGTH + 1)
+				rest = after
+			} else {
+				out = out substr(rest, 1, pos + length(key) - 1)
+				rest = after
+			}
+		}
+		return out
+	}
+	{
+		s = $0
+		# Mask Telegram bot tokens in URLs
+		while (match(s, /bot[0-9][0-9][0-9][0-9][0-9]+:[A-Za-z0-9_-]+/)) {
+			s = substr(s, 1, RSTART - 1) "bot[REDACTED]" substr(s, RSTART + RLENGTH)
+		}
+		# Mask Bearer tokens
+		low = tolower(s)
+		bpos = index(low, "bearer ")
+		if (bpos > 0) {
+			after = substr(s, bpos + 7)
+			match(after, /^[^[:space:]"'\'',;&]+/)
+			if (RLENGTH > 0) {
+				s = substr(s, 1, bpos + 6) "[REDACTED]" substr(after, RLENGTH + 1)
+			}
+		}
+		# Mask user:pass@ in URLs
+		while (match(s, /:\/\/[^\/[:space:]:]+:[^\/[:space:]@]+@/)) {
+			s = substr(s, 1, RSTART + 2) "[REDACTED]@" substr(s, RSTART + RLENGTH)
+		}
+		s = mask_kv(s, "password")
+		s = mask_kv(s, "passwd")
+		s = mask_kv(s, "token")
+		s = mask_kv(s, "secret")
+		s = mask_kv(s, "api_key")
+		s = mask_kv(s, "apikey")
+		s = mask_kv(s, "auth_key")
+		s = mask_kv(s, "auth-key")
+		s = mask_kv(s, "authorization")
+		s = mask_kv(s, "webhook")
+		print s
+	}'
+}
+
+make_tmp_dir() {
+	_base="$1"
+	_i=0
+	while [ "$_i" -lt 20 ]; do
+		_d="${_base}.$$.$(date +%s).$_i"
+		if mkdir "$_d" 2>/dev/null; then
+			chmod 0700 "$_d"
+			printf '%s\n' "$_d"
+			return 0
+		fi
+		_i=$((_i + 1))
+	done
+	fail "unable to create temp directory"
+}
+
+nvram_get() {
+	"$NVRAM_BIN" get "$1" 2>/dev/null || true
+}
+
+get_arch() {
+	if [ -n "$ARCH_OVERRIDE" ]; then
+		printf '%s\n' "$ARCH_OVERRIDE"
+	else
+		uname -m
+	fi
+}
+
+get_model() {
+	_m=$(nvram_get productid)
+	if [ -n "$_m" ]; then
+		printf '%s\n' "$_m"
+	else
+		printf '%s\n' "unknown"
+	fi
+}
+
+free_kb() {
+	_path="$1"
+	if [ ! -e "$_path" ]; then
+		echo 0
+		return 0
+	fi
+	_out=$(df -kP "$_path" 2>/dev/null || df -k "$_path" 2>/dev/null || true)
+	_kb=$(printf '%s\n' "$_out" | awk 'NR>1 { val=$4 } END { print (val ~ /^[0-9]+$/) ? val : 0 }')
+	printf '%s\n' "${_kb:-0}"
+}
+
+existing_parent() {
+	_p="$1"
+	while [ ! -e "$_p" ] && [ "$_p" != "/" ] && [ -n "$_p" ]; do
+		_p=$(dirname "$_p")
+	done
+	printf '%s\n' "${_p:-/}"
+}
+
+get_mem_info() {
+	if [ ! -r "$MEMINFO_FILE" ]; then
+		MEM_TOTAL_KB=0
+		MEM_AVAIL_KB=0
+		return 0
+	fi
+	_vals=$(awk '
+		/^MemTotal:/     { t=$2+0 }
+		/^MemAvailable:/ { a=$2+0; has_a=1 }
+		/^MemFree:/      { f=$2+0 }
+		/^Buffers:/      { b=$2+0 }
+		/^Cached:/       { c=$2+0 }
+		END {
+			if (!has_a) a = f + b + c
+			print t, a
+		}' "$MEMINFO_FILE")
+	MEM_TOTAL_KB=$(printf '%s\n' "$_vals" | awk '{print $1}')
+	MEM_AVAIL_KB=$(printf '%s\n' "$_vals" | awk '{print $2}')
+}
+
+detect_usb_root() {
+	if [ -n "$USB_ROOT_OVERRIDE_SET" ]; then
+		if [ -n "$USB_ROOT_OVERRIDE" ] && [ -d "$USB_ROOT_OVERRIDE" ]; then
+			readlink -f "$USB_ROOT_OVERRIDE"
+			return 0
+		fi
+		return 1
+	fi
+	[ -r "$MOUNTS_FILE" ] || return 1
+	_best=
+	_best_prio=-1
+	_best_free=-1
+	# Parse mounted ext4/ext3/ext2/btrfs/xfs read-write volumes under /tmp/mnt/<vol>
+	_cands=$(awk '
+		{
+			mnt = $2
+			fs = $3
+			opts = $4
+			gsub(/\\040/, " ", mnt)
+			if (mnt !~ /^\/tmp\/mnt\/[^\/]+$/) next
+			if (mnt ~ /[[:cntrl:]]/) next
+			if (fs != "ext4" && fs != "ext3" && fs != "ext2" && fs != "btrfs" && fs != "xfs") next
+			n = split(opts, arr, ",")
+			is_rw = 0
+			for (i = 1; i <= n; i++) {
+				if (arr[i] == "rw") is_rw = 1
+			}
+			if (is_rw) print mnt
+		}' "$MOUNTS_FILE")
+	_old_ifs=$IFS
+	IFS='
+'
+	for _cand in $_cands; do
+		[ -n "$_cand" ] || continue
+		[ -d "$_cand" ] || continue
+		_real=$(readlink -f "$_cand" 2>/dev/null || true)
+		[ "$_real" = "$_cand" ] || continue
+		_prio=0
+		if [ -d "$_cand/magmucot" ]; then
+			_prio=2
+		elif [ -d "$_cand/entware" ]; then
+			_prio=1
+		fi
+		_f=$(free_kb "$_cand")
+		if [ "$_prio" -gt "$_best_prio" ] || { [ "$_prio" -eq "$_best_prio" ] && [ "$_f" -gt "$_best_free" ]; }; then
+			_best=$_cand
+			_best_prio=$_prio
+			_best_free=$_f
+		fi
+	done
+	IFS=$_old_ifs
+	if [ -n "$_best" ]; then
+		printf '%s\n' "$_best"
+		return 0
+	fi
+	return 1
+}
+
+entware_is_ready() {
+	[ -x "$OPKG_BIN" ]
+}
+
+jffs_scripts_is_enabled() {
+	[ "$(nvram_get jffs2_scripts)" = "1" ]
+}
+
+# Pure POSIX awk JSON reader for catalog.json (emits key=value lines for one package id).
+catalog_read_pkg() {
+	_target_id="$1"
+	[ -r "$CATALOG_FILE" ] || fail "catalog missing: $CATALOG_FILE"
+	awk -v target="$_target_id" '
+	function unesc(s,    out, i, c, n) {
+		out = ""
+		n = length(s)
+		for (i = 1; i <= n; i++) {
+			c = substr(s, i, 1)
+			if (c == "\\" && i < n) {
+				i++
+				nc = substr(s, i, 1)
+				if (nc == "n") out = out "\n"
+				else if (nc == "r") out = out "\r"
+				else if (nc == "t") out = out "\t"
+				else out = out nc
+			} else {
+				out = out c
+			}
+		}
+		return out
+	}
+	function skip_ws() {
+		while (pos <= len) {
+			ch = substr(doc, pos, 1)
+			if (ch == " " || ch == "\t" || ch == "\n" || ch == "\r") pos++
+			else break
+		}
+	}
+	function read_str(    res, ch) {
+		if (substr(doc, pos, 1) != "\"") return ""
+		pos++
+		res = ""
+		while (pos <= len) {
+			ch = substr(doc, pos, 1)
+			if (ch == "\\" && pos < len) {
+				res = res ch substr(doc, pos + 1, 1)
+				pos += 2
+			} else if (ch == "\"") {
+				pos++
+				return unesc(res)
+			} else {
+				res = res ch
+				pos++
+			}
+		}
+		return unesc(res)
+	}
+	function read_atom(    start, ch) {
+		start = pos
+		while (pos <= len) {
+			ch = substr(doc, pos, 1)
+			if (ch == "," || ch == "}" || ch == "]" || ch == " " || ch == "\t" || ch == "\n" || ch == "\r") break
+			pos++
+		}
+		return substr(doc, start, pos - start)
+	}
+	function read_array(    arr, ch, first, item) {
+		pos++ # skip [
+		arr = ""
+		first = 1
+		skip_ws()
+		if (substr(doc, pos, 1) == "]") {
+			pos++
+			return ""
+		}
+		while (pos <= len) {
+			skip_ws()
+			ch = substr(doc, pos, 1)
+			if (ch == "\"") item = read_str()
+			else item = read_atom()
+			gsub(/[\n\r]/, " ", item)
+			if (!first) arr = arr ","
+			arr = arr item
+			first = 0
+			skip_ws()
+			ch = substr(doc, pos, 1)
+			if (ch == ",") { pos++; continue }
+			if (ch == "]") { pos++; break }
+			break
+		}
+		return arr
+	}
+	function skip_value(    ch, d) {
+		skip_ws()
+		ch = substr(doc, pos, 1)
+		if (ch == "\"") { read_str(); return }
+		if (ch == "[" || ch == "{") {
+			d = 0
+			while (pos <= len) {
+				ch = substr(doc, pos, 1)
+				if (ch == "\"") { read_str(); continue }
+				if (ch == "[" || ch == "{") d++
+				else if (ch == "]" || ch == "}") { d--; pos++; if (d == 0) return; continue }
+				pos++
+			}
+			return
+		}
+		read_atom()
+	}
+	{
+		doc = doc $0 "\n"
+	}
+	END {
+		len = length(doc)
+		pos = 1
+		skip_ws()
+		if (substr(doc, pos, 1) != "{") exit 1
+		pos++
+		found = 0
+		while (pos <= len) {
+			skip_ws()
+			if (substr(doc, pos, 1) == "}") break
+			k = read_str()
+			skip_ws()
+			if (substr(doc, pos, 1) == ":") pos++
+			skip_ws()
+			if (k == "packages" && substr(doc, pos, 1) == "[") {
+				pos++ # skip [
+				while (pos <= len) {
+					skip_ws()
+					ch = substr(doc, pos, 1)
+					if (ch == "]") { pos++; break }
+					if (ch != "{") break
+					pos++ # skip {
+					for (dk in rec) delete rec[dk]
+					for (dk in keys) delete keys[dk]
+					nk = 0
+					while (pos <= len) {
+						skip_ws()
+						if (substr(doc, pos, 1) == "}") { pos++; break }
+						fk = read_str()
+						skip_ws()
+						if (substr(doc, pos, 1) == ":") pos++
+						skip_ws()
+						vch = substr(doc, pos, 1)
+						if (vch == "\"") fv = read_str()
+						else if (vch == "[") fv = read_array()
+						else fv = read_atom()
+						gsub(/[\n\r]/, " ", fv)
+						rec[fk] = fv
+						keys[++nk] = fk
+						skip_ws()
+						if (substr(doc, pos, 1) == ",") pos++
+					}
+					if (rec["id"] == target) {
+						for (i = 1; i <= nk; i++) {
+							kk = keys[i]
+							printf "%s=%s\n", kk, rec[kk]
+						}
+						found = 1
+						break
+					}
+					skip_ws()
+					if (substr(doc, pos, 1) == ",") pos++
+				}
+				if (found) break
+			} else {
+				skip_value()
+			}
+			skip_ws()
+			if (substr(doc, pos, 1) == ",") pos++
+		}
+		exit (found ? 0 : 1)
+	}' "$CATALOG_FILE"
+}
+
+load_pkg_meta() {
+	PKG_ID="$1"
+	PKG_NAME=
+	PKG_DESC=
+	PKG_DESC_RU=
+	PKG_CATEGORY=
+	PKG_VERSION=
+	PKG_ARCH=
+	PKG_HOMEPAGE=
+	PKG_LICENSE=
+	PKG_DEPS=
+	PKG_URL=
+	PKG_SHA256=
+	PKG_SIZE=0
+	PKG_CONFIG_PATH=
+	PKG_SERVICE_NAME=
+	PKG_MODELS=
+	PKG_INSTALL_TYPE=
+	PKG_ENTWARE=
+	PKG_REQUIRES_USB=false
+	PKG_RAM_MB=0
+	PKG_UI_PAGE=
+
+	_meta=$(catalog_read_pkg "$PKG_ID") || fail "package $PKG_ID not found in catalog"
+	_old_ifs=$IFS
+	IFS='
+'
+	for _line in $_meta; do
+		case "$_line" in
+			name=*) PKG_NAME=${_line#name=} ;;
+			description=*) PKG_DESC=${_line#description=} ;;
+			description_ru=*) PKG_DESC_RU=${_line#description_ru=} ;;
+			category=*) PKG_CATEGORY=${_line#category=} ;;
+			version=*) PKG_VERSION=${_line#version=} ;;
+			architecture=*) PKG_ARCH=${_line#architecture=} ;;
+			homepage=*) PKG_HOMEPAGE=${_line#homepage=} ;;
+			license=*) PKG_LICENSE=${_line#license=} ;;
+			dependencies=*) PKG_DEPS=${_line#dependencies=} ;;
+			download_url=*) PKG_URL=${_line#download_url=} ;;
+			sha256=*) PKG_SHA256=${_line#sha256=} ;;
+			installed_size=*) PKG_SIZE=${_line#installed_size=} ;;
+			config_path=*) PKG_CONFIG_PATH=${_line#config_path=} ;;
+			service_name=*) PKG_SERVICE_NAME=${_line#service_name=} ;;
+			supported_models=*) PKG_MODELS=${_line#supported_models=} ;;
+			install_type=*) PKG_INSTALL_TYPE=${_line#install_type=} ;;
+			entware_pkg=*) PKG_ENTWARE=${_line#entware_pkg=} ;;
+			requires_usb=*) PKG_REQUIRES_USB=${_line#requires_usb=} ;;
+			ram_estimate_mb=*) PKG_RAM_MB=${_line#ram_estimate_mb=} ;;
+			ui_page=*) PKG_UI_PAGE=${_line#ui_page=} ;;
+		esac
+	done
+	IFS=$_old_ifs
+
+	# Fallback Entware package names if catalog omitted optional field.
+	if [ -z "$PKG_ENTWARE" ]; then
+		case "$PKG_ID" in
+			vnstat) PKG_ENTWARE=vnstat2 ;;
+			tailscale) PKG_ENTWARE=tailscale ;;
+			amneziawg) PKG_ENTWARE=amneziawg ;;
+		esac
+	fi
+	case "$PKG_SIZE" in ''|*[!0-9]*) PKG_SIZE=0 ;; esac
+	case "$PKG_RAM_MB" in ''|*[!0-9.]*) PKG_RAM_MB=0 ;; esac
+}
+
+helper_bin() {
+	_name="$1"
+	if [ -x "$BIN_DIR/$_name" ]; then
+		printf '%s\n' "$BIN_DIR/$_name"
+		return 0
+	fi
+	if [ -x "$SCRIPT_DIR/$_name" ]; then
+		printf '%s\n' "$SCRIPT_DIR/$_name"
+		return 0
+	fi
+	return 1
+}
+
+pkg_main_bin_name() {
+	case "$1" in
+		adguardhome) echo AdGuardHome ;;
+		librespeed) echo librespeed-cli ;;
+		syncthing) echo syncthing ;;
+		rclone) echo rclone ;;
+		netbird) echo netbird ;;
+		*) echo "" ;;
+	esac
+}
+
+pkg_install_dir() {
+	_usb="$1"
+	_id="$2"
+	printf '%s/magmucot/pkg/%s\n' "$_usb" "$_id"
+}
+
+pkg_cfg_target() {
+	case "$1" in
+		adguardhome) printf '%s/adguard\n' "$CFG_DIR" ;;
+		librespeed) printf '%s/speedtest\n' "$CFG_DIR" ;;
+		syncthing) printf '%s/syncthing\n' "$CFG_DIR" ;;
+		rclone) printf '%s/rclone\n' "$CFG_DIR" ;;
+		netbird) printf '%s/netbird\n' "$CFG_DIR" ;;
+		threat-guard) printf '%s/threat\n' "$CFG_DIR" ;;
+		notify-hub) printf '%s/notify.conf\n' "$CFG_DIR" ;;
+		usb-webdav) printf '%s\n' "${MAGMUCOT_WEBDAV_CFG:-/jffs/configs/usb-webdav}" ;;
+		amneziawg) dirname "$AWG_ADDON" ;;
+		vnstat) printf '%s/etc/vnstat.conf\n' "$OPT_DIR" ;;
+		tailscale) printf '%s/var/lib/tailscale\n' "$OPT_DIR" ;;
+	esac
+}
+
+pkg_log_file() {
+	case "$1" in
+		adguardhome) printf '%s/adguard.log\n' "$RUN_DIR" ;;
+		threat-guard) printf '%s/threat.log\n' "$RUN_DIR" ;;
+		notify-hub) printf '%s/notify.log\n' "$RUN_DIR" ;;
+		usb-webdav) printf '%s/log\n' "${MAGMUCOT_WEBDAV_RUN:-/var/run/usb-webdav}" ;;
+		*) printf '%s/%s.log\n' "$RUN_DIR" "$1" ;;
+	esac
+}
+
+find_init_script() {
+	_pat="$1"
+	for _s in "$OPT_DIR"/etc/init.d/S*$_pat*; do
+		if [ -x "$_s" ]; then
+			printf '%s\n' "$_s"
+			return 0
+		fi
+	done
+	return 1
+}
+
+get_autostart() {
+	_id="$1"
+	[ -r "$AUTOSTART_FILE" ] || { echo 0; return 0; }
+	_v=$(awk -F= -v k="$_id" '$1 == k { print $2; exit }' "$AUTOSTART_FILE" 2>/dev/null || true)
+	if [ "$_v" = "1" ]; then echo 1; else echo 0; fi
+}
+
+set_autostart() {
+	_id="$1"
+	_val="$2"
+	case "$_val" in 0|1) ;; *) fail "autostart value must be 0 or 1" ;; esac
+	ensure_dirs
+	_tmp="$AUTOSTART_FILE.tmp.$$"
+	if [ -r "$AUTOSTART_FILE" ]; then
+		awk -F= -v k="$_id" '$1 != k && NF >= 2 { print }' "$AUTOSTART_FILE" > "$_tmp"
+	else
+		: > "$_tmp"
+	fi
+	printf '%s=%s\n' "$_id" "$_val" >> "$_tmp"
+	sort "$_tmp" > "$_tmp.s" && mv "$_tmp.s" "$_tmp"
+	chmod 0600 "$_tmp"
+	mv "$_tmp" "$AUTOSTART_FILE"
+}
+
+opkg_is_installed() {
+	_epkg="$1"
+	entware_is_ready || return 1
+	"$OPKG_BIN" status "$_epkg" 2>/dev/null | grep -q '^Status:.* installed'
+}
+
+opkg_installed_version() {
+	_epkg="$1"
+	entware_is_ready || return 0
+	"$OPKG_BIN" status "$_epkg" 2>/dev/null | awk '/^Version:/ { print $2; exit }' || true
+}
+
+pkg_is_installed() {
+	_id="$1"
+	_usb="$2"
+	case "$PKG_INSTALL_TYPE" in
+		builtin)
+			case "$_id" in
+				usb-webdav) helper_bin usb-webdav >/dev/null 2>&1 ;;
+				threat-guard) helper_bin magmucot-threat >/dev/null 2>&1 ;;
+				notify-hub) helper_bin magmucot-notify >/dev/null 2>&1 ;;
+				*) return 1 ;;
+			esac
+			;;
+		entware)
+			opkg_is_installed "$PKG_ENTWARE"
+			;;
+		ipk)
+			[ -x "$AWG_ADDON" ] || opkg_is_installed "$PKG_ENTWARE"
+			;;
+		tar.gz|zip)
+			[ -n "$_usb" ] || return 1
+			_bname=$(pkg_main_bin_name "$_id")
+			_pdir=$(pkg_install_dir "$_usb" "$_id")
+			[ -n "$_bname" ] && [ -x "$_pdir/$_bname" ] && [ ! -L "$_pdir/$_bname" ]
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+pkg_installed_version() {
+	_id="$1"
+	_usb="$2"
+	case "$PKG_INSTALL_TYPE" in
+		builtin)
+			printf '%s\n' "$PKG_VERSION"
+			;;
+		entware)
+			opkg_installed_version "$PKG_ENTWARE"
+			;;
+		ipk)
+			_v=$(opkg_installed_version "$PKG_ENTWARE")
+			if [ -z "$_v" ] && [ -r "$CFG_DIR/installed/$_id.version" ]; then
+				IFS= read -r _v < "$CFG_DIR/installed/$_id.version" || true
+			fi
+			printf '%s\n' "$_v"
+			;;
+		tar.gz|zip)
+			if [ -n "$_usb" ] && [ -r "$(pkg_install_dir "$_usb" "$_id")/.version" ]; then
+				IFS= read -r _v < "$(pkg_install_dir "$_usb" "$_id")/.version" || true
+				printf '%s\n' "${_v:-}"
+			fi
+			;;
+	esac
+}
+
+pid_alive() {
+	_p="${1:-}"
+	case "$_p" in ''|*[!0-9]*) return 1 ;; esac
+	kill -0 "$_p" 2>/dev/null
+}
+
+pid_rss_kb() {
+	_p="${1:-}"
+	if pid_alive "$_p" && [ -r "/proc/$_p/status" ]; then
+		awk '/^VmRSS:/ { print $2+0; exit }' "/proc/$_p/status" 2>/dev/null || echo 0
+	else
+		echo 0
+	fi
+}
+
+find_pid_file() {
+	_pf="$1"
+	[ -s "$_pf" ] || return 1
+	IFS= read -r _p < "$_pf" || return 1
+	pid_alive "$_p" || return 1
+	printf '%s\n' "$_p"
+}
+
+find_proc_pid() {
+	_needle="$1"
+	if command -v pidof >/dev/null 2>&1; then
+		_p=$(pidof "$_needle" 2>/dev/null | awk '{print $1}' || true)
+		if pid_alive "$_p"; then
+			printf '%s\n' "$_p"
+			return 0
+		fi
+	fi
+	for _pr in /proc/[0-9]*; do
+		[ -r "$_pr/cmdline" ] || continue
+		_cmd=$(tr '\0' ' ' < "$_pr/cmdline" 2>/dev/null || true)
+		case "$_cmd" in
+			*"$_needle"*)
+				_p=${_pr#/proc/}
+				if [ "$_p" != "$$" ] && pid_alive "$_p"; then
+					printf '%s\n' "$_p"
+					return 0
+				fi
+				;;
+		esac
+	done
+	return 1
+}
+
+pkg_running_pid() {
+	_id="$1"
+	case "$_id" in
+		adguardhome)
+			find_pid_file "$RUN_DIR/adguard.pid" || return 1
+			;;
+		usb-webdav)
+			_wd_run=${MAGMUCOT_WEBDAV_RUN:-/var/run/usb-webdav}
+			find_pid_file "$_wd_run/pid" || return 1
+			;;
+		syncthing)
+			find_pid_file "$RUN_DIR/syncthing.pid" || find_proc_pid syncthing || return 1
+			;;
+		netbird)
+			find_pid_file "$RUN_DIR/netbird.pid" || find_proc_pid netbird || return 1
+			;;
+		vnstat)
+			find_proc_pid vnstatd || return 1
+			;;
+		tailscale)
+			find_proc_pid tailscaled || return 1
+			;;
+		amneziawg)
+			find_proc_pid amneziawg-go || return 1
+			;;
+		threat-guard)
+			if [ -f "$RUN_DIR/threat.active" ]; then
+				echo 0
+				return 0
+			fi
+			if _tb=$(helper_bin magmucot-threat 2>/dev/null); then
+				_st=$("$_tb" status-json 2>/dev/null || true)
+				case "$_st" in
+					*'"active":true'*|*'"active": true'*) echo 0; return 0 ;;
+				esac
+			fi
+			return 1
+			;;
+		notify-hub)
+			if [ -r "$CFG_DIR/notify.conf" ] && grep -q '^enabled=1$' "$CFG_DIR/notify.conf" 2>/dev/null; then
+				echo 0
+				return 0
+			fi
+			return 1
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+arch_supported() {
+	_sys_arch="$1"
+	case "$PKG_ARCH" in
+		all) return 0 ;;
+		armv7)
+			case "$_sys_arch" in aarch64|arm64|armv7*|arm*) return 0 ;; *) return 1 ;; esac
+			;;
+		aarch64|aarch64-3.10)
+			case "$_sys_arch" in aarch64|arm64) return 0 ;; *) return 1 ;; esac
+			;;
+		*) return 1 ;;
+	esac
+}
+
+model_supported() {
+	_mod="$1"
+	[ -z "$PKG_MODELS" ] && return 0
+	case ",$PKG_MODELS," in
+		*",$_mod,"*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+deps_met() {
+	[ -z "$PKG_DEPS" ] && return 0
+	_old_ifs=$IFS
+	IFS=,
+	for _dep in $PKG_DEPS; do
+		case "$_dep" in
+			entware) entware_is_ready || { IFS=$_old_ifs; return 1; } ;;
+			jffs_scripts) jffs_scripts_is_enabled || { IFS=$_old_ifs; return 1; } ;;
+		esac
+	done
+	IFS=$_old_ifs
+	return 0
+}
+
+is_updating() {
+	_id="$1"
+	_uf="$UPDATING_DIR/$_id"
+	[ -s "$_uf" ] || return 1
+	IFS= read -r _up < "$_uf" || return 1
+	if pid_alive "$_up"; then
+		return 0
+	fi
+	rm -f "$_uf" 2>/dev/null || true
+	return 1
+}
+
+set_error_state() {
+	ensure_dirs
+	printf '%s\n' "$2" > "$STATE_DIR/$1.error"
+}
+
+clear_error_state() {
+	rm -f "$STATE_DIR/$1.error" 2>/dev/null || true
+}
+
+read_error_state() {
+	_ef="$STATE_DIR/$1.error"
+	if [ -r "$_ef" ]; then
+		cat "$_ef"
+	fi
+}
+
+cmd_status_json() {
+	_arch=$(get_arch)
+	_model=$(get_model)
+	if _usb=$(detect_usb_root 2>/dev/null); then
+		_usb_mounted=true
+		_usb_free=$(free_kb "$_usb")
+	else
+		_usb=
+		_usb_mounted=false
+		_usb_free=0
+	fi
+	_jffs_path=$(existing_parent "$CFG_DIR")
+	_jffs_free=$(free_kb "$_jffs_path")
+	get_mem_info
+	if entware_is_ready; then _ent=true; else _ent=false; fi
+	if jffs_scripts_is_enabled; then _jffs_sc=true; else _jffs_sc=false; fi
+
+	printf '{"ok":true,"system":{"arch":"%s","model":"%s","usb_mounted":%s,"usb_path":"%s","usb_free_kb":%s,"jffs_free_kb":%s,"mem_total_kb":%s,"mem_avail_kb":%s,"entware_ready":%s,"jffs_scripts_enabled":%s},"packages":[' \
+		"$(json_esc "$_arch")" "$(json_esc "$_model")" "$_usb_mounted" "$(json_esc "$_usb")" \
+		"$_usb_free" "$_jffs_free" "$MEM_TOTAL_KB" "$MEM_AVAIL_KB" "$_ent" "$_jffs_sc"
+
+	_first=1
+	for _id in $PKG_ALLOWLIST; do
+		load_pkg_meta "$_id"
+		_inst=false
+		_inst_ver=
+		_auto=$(get_autostart "$_id")
+		_pid=0
+		_ram=0
+		_err=
+		_upd_avail=false
+
+		if pkg_is_installed "$_id" "$_usb"; then
+			_inst=true
+			_inst_ver=$(pkg_installed_version "$_id" "$_usb")
+		fi
+
+		if is_updating "$_id"; then
+			_state=updating
+		elif ! arch_supported "$_arch"; then
+			_state=unsupported_arch
+		elif ! model_supported "$_model"; then
+			_state=unsupported_arch
+			_err="unsupported model: $_model"
+		elif [ "$_inst" = true ]; then
+			if _rpid=$(pkg_running_pid "$_id" 2>/dev/null); then
+				_pid=$_rpid
+				if [ "$_pid" -gt 0 ] 2>/dev/null; then
+					_ram=$(pid_rss_kb "$_pid")
+				fi
+				_state=running
+				clear_error_state "$_id"
+				if [ -n "$_inst_ver" ] && [ -n "$PKG_VERSION" ] && [ "$_inst_ver" != "$PKG_VERSION" ]; then
+					_upd_avail=true
+				fi
+			else
+				_err=$(read_error_state "$_id")
+				if [ -n "$_err" ]; then
+					_state=error
+				elif [ -n "$_inst_ver" ] && [ -n "$PKG_VERSION" ] && [ "$_inst_ver" != "$PKG_VERSION" ]; then
+					_state=update_available
+					_upd_avail=true
+				else
+					case "$_id" in
+						librespeed|rclone) _state=installed ;;
+						*) _state=stopped ;;
+					esac
+				fi
+			fi
+		else
+			_err=$(read_error_state "$_id")
+			if [ "$PKG_REQUIRES_USB" = true ] && [ "$_usb_mounted" = false ]; then
+				_state=missing_usb
+			elif ! deps_met; then
+				_state=missing_dependency
+			elif [ -n "$_err" ]; then
+				_state=error
+			else
+				_state=not_installed
+			fi
+		fi
+
+		_deps_json=$(printf '%s' "$PKG_DEPS" | awk -F, '{
+			for (i=1; i<=NF; i++) if ($i != "") {
+				if (n++) printf ","
+				gsub(/\\/, "\\\\", $i); gsub(/"/, "\\\"", $i)
+				printf "\"%s\"", $i
+			}
+		}')
+		_mods_json=$(printf '%s' "$PKG_MODELS" | awk -F, '{
+			for (i=1; i<=NF; i++) if ($i != "") {
+				if (n++) printf ","
+				gsub(/\\/, "\\\\", $i); gsub(/"/, "\\\"", $i)
+				printf "\"%s\"", $i
+			}
+		}')
+		if [ "$_auto" = "1" ]; then _auto_b=true; else _auto_b=false; fi
+
+		if [ "$_first" = 0 ]; then printf ','; fi
+		_first=0
+		printf '{"id":"%s","name":"%s","description":"%s","description_ru":"%s","category":"%s","state":"%s","installed":%s,"installed_version":"%s","available_version":"%s","update_available":%s,"architecture":"%s","homepage":"%s","license":"%s","dependencies":[%s],"supported_models":[%s],"install_type":"%s","requires_usb":%s,"ram_estimate_mb":%s,"installed_size":%s,"config_path":"%s","service_name":"%s","ui_page":"%s","autostart":%s,"pid":%s,"ram_kb":%s,"error":"%s"}' \
+			"$(json_esc "$_id")" "$(json_esc "$PKG_NAME")" "$(json_esc "$PKG_DESC")" "$(json_esc "$PKG_DESC_RU")" \
+			"$(json_esc "$PKG_CATEGORY")" "$(json_esc "$_state")" "$_inst" \
+			"$(json_esc "$_inst_ver")" "$(json_esc "$PKG_VERSION")" "$_upd_avail" \
+			"$(json_esc "$PKG_ARCH")" "$(json_esc "$PKG_HOMEPAGE")" "$(json_esc "$PKG_LICENSE")" \
+			"$_deps_json" "$_mods_json" "$(json_esc "$PKG_INSTALL_TYPE")" "$PKG_REQUIRES_USB" \
+			"$PKG_RAM_MB" "$PKG_SIZE" "$(json_esc "$PKG_CONFIG_PATH")" "$(json_esc "$PKG_SERVICE_NAME")" \
+			"$(json_esc "$PKG_UI_PAGE")" "$_auto_b" "$_pid" "$_ram" "$(json_esc "$_err")"
+	done
+	printf ']}\n'
+}
+
+check_url_allowed() {
+	_u="$1"
+	case "$_u" in
+		https://*) return 0 ;;
+		http://127.0.0.1:*|http://localhost:*)
+			if [ -z "${GATEWAY_INTERFACE:-}" ] && [ "$ALLOW_TEST_HTTP" = "1" ]; then
+				return 0
+			fi
+			fail "non-HTTPS download URL rejected"
+			;;
+		*) fail "invalid download URL scheme" ;;
+	esac
+}
+
+verify_sha256() {
+	_file="$1"
+	_expected=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+	case "$_expected" in
+		''|*[!0-9a-f]*) fail "invalid expected sha256 digest" ;;
+	esac
+	[ "${#_expected}" -eq 64 ] || fail "expected sha256 must be 64 hex chars"
+	_actual=$(sha256sum "$_file" | awk '{print tolower($1)}')
+	[ "$_actual" = "$_expected" ] || fail "SHA-256 mismatch (expected $_expected, got $_actual)"
+}
+
+validate_tar_paths() {
+	_list_file="$1"
+	awk '
+		{
+			p = $0
+			sub(/\r$/, "", p)
+			if (p == "") next
+			if (substr(p, 1, 1) == "/") { print "absolute path: " p; exit 1 }
+			if (p ~ /\\/) { print "backslash in path: " p; exit 1 }
+			if (p ~ /[[:cntrl:]]/) { print "control char in path"; exit 1 }
+			if (p == ".." || p ~ /^\.\.\// || p ~ /\/\.\.\// || p ~ /\/\.\.$/) {
+				print "path traversal: " p; exit 1
+			}
+			count++
+		}
+		END { if (count == 0) { print "empty archive"; exit 1 } }
+	' "$_list_file"
+}
+
+validate_tar_gz() {
+	_archive="$1"
+	_tdir="$2"
+	tar -tzf "$_archive" > "$_tdir/tar.list" || fail "corrupt tar.gz archive"
+	_reason=$(validate_tar_paths "$_tdir/tar.list") || fail "unsafe archive entry: $_reason"
+	tar -tvzf "$_archive" > "$_tdir/tar.vlist" || fail "unable to inspect tar.gz metadata"
+	_reason=$(awk '
+		{
+			t = substr($0, 1, 1)
+			if (t == "b" || t == "c" || t == "p") {
+				print "disallowed special file type: " t; exit 1
+			}
+			if (t == "l" || t == "h") {
+				idx = index($0, " -> ")
+				if (idx == 0) idx = index($0, " link to ")
+				if (idx > 0) {
+					if (substr($0, idx, 4) == " -> ") tgt = substr($0, idx + 4)
+					else tgt = substr($0, idx + 9)
+					if (substr(tgt, 1, 1) == "/" || tgt == ".." || tgt ~ /^\.\.\// || tgt ~ /\/\.\.\// || tgt ~ /\/\.\.$/) {
+						print "unsafe link target: " tgt; exit 1
+					}
+				}
+			}
+		}
+	' "$_tdir/tar.vlist") || fail "unsafe archive metadata: $_reason"
+}
+
+validate_zip() {
+	_archive="$1"
+	_tdir="$2"
+	command -v unzip >/dev/null 2>&1 || fail "unzip is required to extract zip packages"
+	unzip -l "$_archive" > "$_tdir/zip.list" || fail "corrupt zip archive"
+	awk '
+		/^---/ { sep++; next }
+		sep == 1 && NF >= 4 {
+			line = $0
+			sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", line)
+			print line
+		}
+	' "$_tdir/zip.list" > "$_tdir/zip.names"
+	_reason=$(validate_tar_paths "$_tdir/zip.names") || fail "unsafe zip entry: $_reason"
+}
+
+check_extracted_links() {
+	_root="$1"
+	_links=$(find "$_root" -type l 2>/dev/null || true)
+	[ -n "$_links" ] || return 0
+	_old_ifs=$IFS
+	IFS='
+'
+	for _l in $_links; do
+		_tgt=$(readlink "$_l" 2>/dev/null || true)
+		case "$_tgt" in
+			''|/*|..|../*|*/../*|*/..)
+				IFS=$_old_ifs
+				fail "unsafe symlink in extracted package: $_l -> $_tgt"
+				;;
+		esac
+	done
+	IFS=$_old_ifs
+}
+
+check_disk_space() {
+	_usb="$1"
+	_size_bytes="$2"
+	_free=$(free_kb "$_usb")
+	_req_kb=$(( (_size_bytes * 2) / 1024 + 10240 ))
+	if [ "$_free" -lt "$_req_kb" ]; then
+		fail "insufficient USB space: ${_free}KB free, need ${_req_kb}KB"
+	fi
+}
+
+check_prereqs() {
+	_id="$1"
+	_arch=$(get_arch)
+	_model=$(get_model)
+	arch_supported "$_arch" || fail "unsupported architecture: $_arch (package requires $PKG_ARCH)"
+	model_supported "$_model" || fail "unsupported model: $_model"
+	if [ "$PKG_REQUIRES_USB" = true ]; then
+		USB_PATH=$(detect_usb_root 2>/dev/null || true)
+		[ -n "$USB_PATH" ] || fail "USB storage volume not mounted"
+	else
+		USB_PATH=$(detect_usb_root 2>/dev/null || true)
+	fi
+	if [ -n "$PKG_DEPS" ]; then
+		_old_ifs=$IFS
+		IFS=,
+		for _dep in $PKG_DEPS; do
+			case "$_dep" in
+				entware) entware_is_ready || { IFS=$_old_ifs; fail "Entware (/opt/bin/opkg) is required"; } ;;
+				jffs_scripts) jffs_scripts_is_enabled || { IFS=$_old_ifs; fail "Enable JFFS custom scripts first (jffs2_scripts=1)"; } ;;
+			esac
+		done
+		IFS=$_old_ifs
+	fi
+}
+
+service_action_dispatch() {
+	_act="$1"
+	_id="$2"
+	_usb=$(detect_usb_root 2>/dev/null || true)
+	case "$_id" in
+		adguardhome)
+			_bin=$(helper_bin magmucot-adguard) || fail "magmucot-adguard not found"
+			"$_bin" "$_act"
+			;;
+		usb-webdav)
+			_bin=$(helper_bin usb-webdav) || fail "usb-webdav not found"
+			"$_bin" "$_act"
+			;;
+		threat-guard)
+			_bin=$(helper_bin magmucot-threat) || fail "magmucot-threat not found"
+			"$_bin" "$_act"
+			;;
+		notify-hub)
+			if _bin=$(helper_bin magmucot-notify 2>/dev/null); then
+				"$_bin" "$_act"
+			else
+				case "$_act" in
+					start|restart) [ -r "$CFG_DIR/notify.conf" ] || fail "notify-hub not configured" ;;
+					stop) return 0 ;;
+				esac
+			fi
+			;;
+		syncthing)
+			if _bin=$(helper_bin magmucot-sync 2>/dev/null); then
+				"$_bin" "$_act" syncthing
+			else
+				syncthing_direct "$_act" "$_usb"
+			fi
+			;;
+		rclone)
+			if _bin=$(helper_bin magmucot-sync 2>/dev/null); then
+				"$_bin" "$_act" rclone
+			else
+				fail "rclone is a CLI tool; configure sync tasks in Tools_USBWebDAV.asp"
+			fi
+			;;
+		librespeed)
+			if _bin=$(helper_bin magmucot-speedtest 2>/dev/null); then
+				"$_bin" "$_act"
+			else
+				fail "librespeed is an on-demand CLI tool; run from Tools_Speedtest.asp"
+			fi
+			;;
+		amneziawg)
+			[ -x "$AWG_ADDON" ] || fail "amneziawg add-on not installed"
+			"$AWG_ADDON" "$_act"
+			;;
+		vnstat)
+			_init=$(find_init_script vnstat) || fail "vnstat init script not found"
+			"$_init" "$_act"
+			;;
+		tailscale)
+			if _init=$(find_init_script tailscale 2>/dev/null); then
+				"$_init" "$_act"
+			else
+				fail "tailscale init script not found"
+			fi
+			;;
+		netbird)
+			netbird_direct "$_act" "$_usb"
+			;;
+	esac
+}
+
+syncthing_direct() {
+	_act="$1"
+	_usb="$2"
+	_pf="$RUN_DIR/syncthing.pid"
+	_lf="$RUN_DIR/syncthing.log"
+	case "$_act" in
+		stop)
+			if _p=$(find_pid_file "$_pf" 2>/dev/null); then
+				kill -TERM "$_p" 2>/dev/null || true
+				_n=0
+				while [ "$_n" -lt 10 ]; do
+					pid_alive "$_p" || break
+					sleep 1
+					_n=$((_n + 1))
+				done
+				if pid_alive "$_p"; then kill -KILL "$_p" 2>/dev/null || true; fi
+			fi
+			: > "$_pf"
+			;;
+		start)
+			[ -n "$_usb" ] || fail "USB volume not mounted"
+			_bin="$(pkg_install_dir "$_usb" syncthing)/syncthing"
+			[ -x "$_bin" ] || fail "syncthing binary not installed"
+			if find_pid_file "$_pf" >/dev/null 2>&1; then return 0; fi
+			_lan=$(nvram_get lan_ipaddr)
+			[ -n "$_lan" ] || _lan=127.0.0.1
+			mkdir -p "$CFG_DIR/syncthing"
+			env -i PATH="$PATH" HOME="$CFG_DIR/syncthing" \
+				"$_bin" serve --home="$CFG_DIR/syncthing" \
+				--gui-address="$_lan:8384" --no-browser --no-upgrade \
+				9>&- </dev/null >>"$_lf" 2>&1 &
+			echo "$!" > "$_pf"
+			sleep 1
+			find_pid_file "$_pf" >/dev/null 2>&1 || fail "syncthing failed to start; check $_lf"
+			;;
+		restart)
+			syncthing_direct stop "$_usb"
+			syncthing_direct start "$_usb"
+			;;
+	esac
+}
+
+netbird_direct() {
+	_act="$1"
+	_usb="$2"
+	_pf="$RUN_DIR/netbird.pid"
+	_lf="$RUN_DIR/netbird.log"
+	case "$_act" in
+		stop)
+			if _p=$(find_pid_file "$_pf" 2>/dev/null); then
+				kill -TERM "$_p" 2>/dev/null || true
+				_n=0
+				while [ "$_n" -lt 10 ]; do
+					pid_alive "$_p" || break
+					sleep 1
+					_n=$((_n + 1))
+				done
+				if pid_alive "$_p"; then kill -KILL "$_p" 2>/dev/null || true; fi
+			fi
+			: > "$_pf"
+			;;
+		start)
+			[ -n "$_usb" ] || fail "USB volume not mounted"
+			_bin="$(pkg_install_dir "$_usb" netbird)/netbird"
+			[ -x "$_bin" ] || fail "netbird binary not installed"
+			if find_pid_file "$_pf" >/dev/null 2>&1; then return 0; fi
+			mkdir -p "$CFG_DIR/netbird"
+			env -i PATH="$PATH" \
+				"$_bin" service run --config "$CFG_DIR/netbird/config.json" \
+				--log-file "$_lf" 9>&- </dev/null >>"$_lf" 2>&1 &
+			echo "$!" > "$_pf"
+			sleep 1
+			find_pid_file "$_pf" >/dev/null 2>&1 || fail "netbird failed to start; check $_lf"
+			;;
+		restart)
+			netbird_direct stop "$_usb"
+			netbird_direct start "$_usb"
+			;;
+	esac
+}
+
+install_archive_pkg() {
+	_id="$1"
+	_archive="$2"
+	_usb="$3"
+	_tdir="$4"
+
+	_pkg_root="$_usb/magmucot/pkg"
+	mkdir -p "$_pkg_root" "$_usb/magmucot/data"
+	_dest="$_pkg_root/$_id"
+	_stage="$_pkg_root/$_id.new"
+	_extract="$_pkg_root/$_id.extract.$$"
+	_prev="$_pkg_root/$_id.prev"
+	rm -rf "$_stage" "$_extract"
+	mkdir -p "$_stage" "$_extract"
+	chmod 0755 "$_stage"
+
+	case "$PKG_INSTALL_TYPE" in
+		tar.gz)
+			validate_tar_gz "$_archive" "$_tdir"
+			tar -xzf "$_archive" -C "$_extract" || { rm -rf "$_stage" "$_extract"; fail "tar extraction failed"; }
+			;;
+		zip)
+			validate_zip "$_archive" "$_tdir"
+			unzip -q -o "$_archive" -d "$_extract" || { rm -rf "$_stage" "$_extract"; fail "zip extraction failed"; }
+			;;
+		*)
+			rm -rf "$_stage" "$_extract"
+			fail "unsupported archive type: $PKG_INSTALL_TYPE"
+			;;
+	esac
+
+	check_extracted_links "$_extract"
+
+	# Flatten single top-level directory if present.
+	_entries=$(ls -A "$_extract")
+	_count=$(printf '%s\n' "$_entries" | awk 'NF{c++} END{print c+0}')
+	if [ "$_count" -eq 1 ] && [ -d "$_extract/$_entries" ] && [ ! -L "$_extract/$_entries" ]; then
+		_src="$_extract/$_entries"
+	else
+		_src="$_extract"
+	fi
+	_old_ifs=$IFS
+	IFS='
+'
+	for _item in $(ls -A "$_src"); do
+		mv "$_src/$_item" "$_stage/$_item"
+	done
+	IFS=$_old_ifs
+	rm -rf "$_extract"
+
+	_bname=$(pkg_main_bin_name "$_id")
+	if [ -n "$_bname" ]; then
+		if [ ! -f "$_stage/$_bname" ] || [ -L "$_stage/$_bname" ]; then
+			rm -rf "$_stage"
+			fail "expected binary $_bname missing or invalid in archive"
+		fi
+		chmod 0755 "$_stage/$_bname"
+	fi
+	printf '%s\n' "$PKG_VERSION" > "$_stage/.version"
+	chmod 0644 "$_stage/.version"
+
+	_was_running=0
+	if pkg_running_pid "$_id" >/dev/null 2>&1; then
+		_was_running=1
+		service_action_dispatch stop "$_id" || true
+	fi
+
+	rm -rf "$_prev"
+	if [ -d "$_dest" ]; then
+		mv "$_dest" "$_prev"
+	fi
+	if ! mv "$_stage" "$_dest"; then
+		rm -rf "$_stage"
+		if [ -d "$_prev" ]; then mv "$_prev" "$_dest"; fi
+		fail "atomic swap failed for $_id"
+	fi
+
+	clear_error_state "$_id"
+	if [ "$_was_running" = "1" ]; then
+		if ! service_action_dispatch start "$_id"; then
+			append_log "WARN: $_id failed to start after upgrade; rolling back"
+			service_action_dispatch stop "$_id" >/dev/null 2>&1 || true
+			if [ -d "$_prev" ]; then
+				rm -rf "$_dest"
+				mv "$_prev" "$_dest"
+				service_action_dispatch start "$_id" >/dev/null 2>&1 || true
+				set_error_state "$_id" "upgrade start failed; rolled back to previous version"
+				fail "$_id failed health check after upgrade; rolled back"
+			fi
+			set_error_state "$_id" "start failed after install"
+			fail "$_id failed to start after install"
+		fi
+	fi
+	append_log "INFO: installed $_id $PKG_VERSION"
+}
+
+install_ipk_pkg() {
+	_id="$1"
+	_ipk="$2"
+	_tdir="$3"
+	if [ "$_id" = "amneziawg" ]; then
+		[ ! -e "$AWG_BUILTIN" ] || fail "built-in $AWG_BUILTIN exists; upgrade firmware without built-in AWG first"
+	fi
+	# Validate gzip tar container if magic bytes are 1f 8b.
+	_magic=$(od -An -tx1 -N2 "$_ipk" 2>/dev/null | tr -d ' \n' || true)
+	if [ "$_magic" = "1f8b" ]; then
+		validate_tar_gz "$_ipk" "$_tdir"
+	fi
+	"$OPKG_BIN" install "$_ipk" || fail "opkg install failed for $_id"
+	if [ "$_id" = "amneziawg" ]; then
+		[ -x "$AWG_ADDON" ] || fail "amneziawg installation incomplete ($AWG_ADDON missing)"
+	fi
+	mkdir -p "$CFG_DIR/installed"
+	printf '%s\n' "$PKG_VERSION" > "$CFG_DIR/installed/$_id.version"
+	clear_error_state "$_id"
+	append_log "INFO: installed ipk $_id $PKG_VERSION"
+}
+
+cmd_install() {
+	_id="$1"
+	_local_file="${2:-}"
+	require_pkg_id "$_id"
+	load_pkg_meta "$_id"
+	ensure_dirs
+
+	if [ "$PKG_INSTALL_TYPE" = "builtin" ]; then
+		if pkg_is_installed "$_id" ""; then
+			printf '{"ok":true,"id":"%s","message":"built-in service already available"}\n' "$(json_esc "$_id")"
+			return 0
+		fi
+		fail "built-in service $_id binary missing from firmware"
+	fi
+
+	_cleanup_upload=
+	if [ -n "$_local_file" ]; then
+		if [ -L "$_local_file" ]; then
+			case "$_local_file" in
+				/tmp/magmucot-upload/*) _cleanup_upload="$_local_file" ;;
+			esac
+		else
+			_real_local=$(readlink -f "$_local_file" 2>/dev/null || printf '%s' "$_local_file")
+			case "$_real_local" in
+				/tmp/magmucot-upload/*) _cleanup_upload="$_real_local" ;;
+			esac
+		fi
+	fi
+	_tdir=
+	trap '[ -z "$_tdir" ] || rm -rf "$_tdir"; rm -f "$UPDATING_DIR/$_id"; [ -z "$_cleanup_upload" ] || rm -f "$_cleanup_upload"' EXIT
+
+	check_prereqs "$_id"
+	if [ -n "$USB_PATH" ]; then
+		check_disk_space "$USB_PATH" "$PKG_SIZE"
+	fi
+
+	echo "$$" > "$UPDATING_DIR/$_id"
+	_tdir=$(make_tmp_dir "$RUN_DIR/tmp-inst")
+
+	if [ "$PKG_INSTALL_TYPE" = "entware" ] && [ -z "$_local_file" ]; then
+		"$OPKG_BIN" update || fail "opkg update failed"
+		"$OPKG_BIN" install "$PKG_ENTWARE" || fail "opkg install $PKG_ENTWARE failed"
+		clear_error_state "$_id"
+		append_log "INFO: installed entware package $PKG_ENTWARE for $_id"
+		printf '{"ok":true,"id":"%s","version":"%s"}\n' "$(json_esc "$_id")" "$(json_esc "$PKG_VERSION")"
+		return 0
+	fi
+
+	_dl_file="$_tdir/pkg.download"
+	if [ -n "$_local_file" ]; then
+		[ -f "$_local_file" ] && [ ! -L "$_local_file" ] || fail "local package file missing or invalid"
+		cp "$_local_file" "$_dl_file"
+	else
+		[ -n "$PKG_URL" ] || fail "no download_url for $_id"
+		check_url_allowed "$PKG_URL"
+		if [ "$ALLOW_TEST_HTTP" = "1" ] && [ -z "${GATEWAY_INTERFACE:-}" ]; then
+			"$CURL_BIN" -fsSL --connect-timeout 15 --max-time 300 --retry 2 -o "$_dl_file" "$PKG_URL" || fail "download failed for $_id"
+		else
+			"$CURL_BIN" -fsSL --proto '=https' --proto-redir '=https' \
+				--connect-timeout 15 --max-time 300 --retry 2 \
+				-o "$_dl_file" "$PKG_URL" || fail "download failed for $_id"
+		fi
+	fi
+
+	verify_sha256 "$_dl_file" "$PKG_SHA256"
+
+	case "$PKG_INSTALL_TYPE" in
+		tar.gz|zip)
+			install_archive_pkg "$_id" "$_dl_file" "$USB_PATH" "$_tdir"
+			;;
+		ipk|entware)
+			install_ipk_pkg "$_id" "$_dl_file" "$_tdir"
+			;;
+		*)
+			fail "unsupported install_type: $PKG_INSTALL_TYPE"
+			;;
+	esac
+	printf '{"ok":true,"id":"%s","version":"%s"}\n' "$(json_esc "$_id")" "$(json_esc "$PKG_VERSION")"
+}
+
+cmd_rollback() {
+	_id="$1"
+	require_pkg_id "$_id"
+	load_pkg_meta "$_id"
+	ensure_dirs
+	case "$PKG_INSTALL_TYPE" in
+		tar.gz|zip) ;;
+		*) fail "rollback is supported only for archive-installed packages" ;;
+	esac
+	_usb=$(detect_usb_root 2>/dev/null || true)
+	[ -n "$_usb" ] || fail "USB volume not mounted"
+	_dest=$(pkg_install_dir "$_usb" "$_id")
+	_prev="${_dest}.prev"
+	[ -d "$_prev" ] && [ ! -L "$_prev" ] || fail "no previous version backup for $_id"
+
+	_was_running=0
+	if pkg_running_pid "$_id" >/dev/null 2>&1; then
+		_was_running=1
+	fi
+	service_action_dispatch stop "$_id" >/dev/null 2>&1 || true
+
+	_old="${_dest}.old.$$"
+	rm -rf "$_old"
+	if [ -d "$_dest" ]; then
+		mv "$_dest" "$_old"
+	fi
+	mv "$_prev" "$_dest"
+	rm -rf "$_old"
+	clear_error_state "$_id"
+
+	if [ "$_was_running" = "1" ] || [ "$(get_autostart "$_id")" = "1" ]; then
+		service_action_dispatch start "$_id" || fail "rollback restored files, but start failed"
+	fi
+	_ver=$(pkg_installed_version "$_id" "$_usb")
+	append_log "INFO: rolled back $_id to ${_ver:-unknown}"
+	printf '{"ok":true,"id":"%s","version":"%s"}\n' "$(json_esc "$_id")" "$(json_esc "$_ver")"
+}
+
+cmd_remove() {
+	_id="$1"
+	require_pkg_id "$_id"
+	load_pkg_meta "$_id"
+	ensure_dirs
+	if [ "$PKG_INSTALL_TYPE" = "builtin" ]; then
+		fail "built-in service $_id cannot be removed; use stop instead"
+	fi
+	service_action_dispatch stop "$_id" >/dev/null 2>&1 || true
+	case "$PKG_INSTALL_TYPE" in
+		entware|ipk)
+			entware_is_ready || fail "Entware opkg unavailable"
+			"$OPKG_BIN" remove "$PKG_ENTWARE" || fail "opkg remove failed for $PKG_ENTWARE"
+			rm -f "$CFG_DIR/installed/$_id.version"
+			;;
+		tar.gz|zip)
+			_usb=$(detect_usb_root 2>/dev/null || true)
+			if [ -n "$_usb" ]; then
+				_dest=$(pkg_install_dir "$_usb" "$_id")
+				rm -rf "$_dest" "${_dest}.prev" "${_dest}.new"
+			fi
+			;;
+	esac
+	set_autostart "$_id" 0
+	clear_error_state "$_id"
+	append_log "INFO: removed $_id (user config preserved)"
+	printf '{"ok":true,"id":"%s","config_preserved":true}\n' "$(json_esc "$_id")"
+}
+
+cmd_logs() {
+	_id="$1"
+	_lines="${2:-100}"
+	require_pkg_id "$_id"
+	case "$_lines" in ''|*[!0-9]*) _lines=100 ;; esac
+	if [ "$_lines" -lt 1 ]; then _lines=1; fi
+	if [ "$_lines" -gt 200 ]; then _lines=200; fi
+	_lf=$(pkg_log_file "$_id")
+	if [ -r "$_lf" ]; then
+		tail -n "$_lines" "$_lf" | redact_secrets
+	fi
+}
+
+jffs_backup_total_bytes() {
+	_tot=0
+	for _bf in "$BACKUP_DIR"/*.tar.gz; do
+		[ -f "$_bf" ] || continue
+		_bs=$(wc -c < "$_bf" 2>/dev/null | awk '{print $1+0}')
+		_tot=$((_tot + _bs))
+	done
+	printf '%s\n' "$_tot"
+}
+
+select_backup_dir() {
+	if _usb=$(detect_usb_root 2>/dev/null); then
+		BACKUP_DIR_SEL="$_usb/magmucot/backups"
+		mkdir -p "$BACKUP_DIR_SEL"
+		chmod 0700 "$BACKUP_DIR_SEL" 2>/dev/null || true
+		BACKUP_IS_USB=1
+		return 0
+	fi
+	_jffs_path=$(existing_parent "$CFG_DIR")
+	_jfree=$(free_kb "$_jffs_path")
+	if [ "${_jfree:-0}" -lt 4096 ]; then
+		fail "JFFS free space too low for backup (${_jfree}KB < 4096KB); mount USB storage instead"
+	fi
+	mkdir -p "$BACKUP_DIR"
+	chmod 0700 "$BACKUP_DIR"
+	BACKUP_DIR_SEL="$BACKUP_DIR"
+	BACKUP_IS_USB=0
+}
+
+prune_jffs_backups() {
+	# Cap JFFS config backups to max 2 tarballs total and <= 256 KiB combined.
+	while :; do
+		_files=$(ls -1t "$BACKUP_DIR"/*.tar.gz 2>/dev/null || true)
+		_cnt=$(printf '%s\n' "$_files" | awk 'NF{c++} END{print c+0}')
+		_tot=$(jffs_backup_total_bytes)
+		if [ "$_cnt" -le 2 ] && [ "$_tot" -le 262144 ]; then
+			break
+		fi
+		_oldest=$(printf '%s\n' "$_files" | awk 'NF{last=$0} END{print last}')
+		[ -n "$_oldest" ] || break
+		rm -f "$_oldest"
+	done
+}
+
+cmd_backup() {
+	_id="$1"
+	require_pkg_id "$_id"
+	ensure_dirs
+	BACKUP_IS_USB=0
+	BACKUP_DIR_SEL=
+	select_backup_dir
+	_bdir="$BACKUP_DIR_SEL"
+	_target=$(pkg_cfg_target "$_id")
+	[ -e "$_target" ] || fail "no config found for $_id at $_target"
+	_ts=$(date '+%Y%m%d%H%M%S')
+	_out="$_bdir/${_id}-${_ts}.tar.gz"
+	_tmp="${_out}.tmp.$$"
+	_parent=$(dirname "$_target")
+	_base=$(basename "$_target")
+	tar -czf "$_tmp" -C "$_parent" "$_base" || { rm -f "$_tmp"; fail "backup failed for $_id"; }
+	chmod 0600 "$_tmp"
+	if [ "$BACKUP_IS_USB" = "0" ]; then
+		_new_sz=$(wc -c < "$_tmp" 2>/dev/null | awk '{print $1+0}')
+		if [ "${_new_sz:-0}" -gt 262144 ]; then
+			rm -f "$_tmp"
+			fail "config backup too large for JFFS (${_new_sz}B > 262144B); mount USB storage"
+		fi
+		mv "$_tmp" "$_out"
+		prune_jffs_backups
+	else
+		mv "$_tmp" "$_out"
+		_old_baks=$(ls -1t "$_bdir/${_id}-"[0-9]*.tar.gz 2>/dev/null | awk 'NR>5' || true)
+		for _ob in $_old_baks; do
+			rm -f "$_ob"
+		done
+	fi
+	append_log "INFO: backed up $_id config to $_out"
+	printf '{"ok":true,"id":"%s","file":"%s","storage":"%s"}\n' \
+		"$(json_esc "$_id")" "$(json_esc "$_out")" "$([ "$BACKUP_IS_USB" = "1" ] && echo usb || echo jffs)"
+}
+
+cmd_restore() {
+	_id="$1"
+	_file="$2"
+	require_pkg_id "$_id"
+	ensure_dirs
+	case "$_file" in
+		''|..|../*|*/../*|*/..|*[[:cntrl:]]*) fail "invalid backup path" ;;
+	esac
+	[ -f "$_file" ] && [ ! -L "$_file" ] || fail "backup file missing or invalid"
+	_tdir=$(make_tmp_dir "$RUN_DIR/tmp-rst")
+	trap 'rm -rf "$_tdir"' EXIT
+	validate_tar_gz "$_file" "$_tdir"
+
+	_target=$(pkg_cfg_target "$_id")
+	_parent=$(dirname "$_target")
+	_base=$(basename "$_target")
+	mkdir -p "$_parent"
+	if [ -e "$_target" ]; then
+		_ts=$(date '+%Y%m%d%H%M%S')
+		if _usb=$(detect_usb_root 2>/dev/null); then
+			_pbdir="$_usb/magmucot/backups"
+			mkdir -p "$_pbdir"
+			tar -czf "$_pbdir/${_id}-prerestore-${_ts}.tar.gz" -C "$_parent" "$_base" 2>/dev/null || true
+		else
+			_jfree=$(free_kb "$(existing_parent "$CFG_DIR")")
+			if [ "${_jfree:-0}" -ge 4096 ]; then
+				mkdir -p "$BACKUP_DIR"
+				_ptmp="$BACKUP_DIR/${_id}-prerestore-${_ts}.tar.gz.tmp.$$"
+				if tar -czf "$_ptmp" -C "$_parent" "$_base" 2>/dev/null; then
+					_psz=$(wc -c < "$_ptmp" 2>/dev/null | awk '{print $1+0}')
+					if [ "${_psz:-0}" -le 262144 ]; then
+						chmod 0600 "$_ptmp"
+						mv "$_ptmp" "$BACKUP_DIR/${_id}-prerestore-${_ts}.tar.gz"
+						prune_jffs_backups
+					else
+						rm -f "$_ptmp"
+					fi
+				else
+					rm -f "$_ptmp"
+				fi
+			fi
+		fi
+	fi
+	mkdir -p "$_tdir/extract"
+	tar -xzf "$_file" -C "$_tdir/extract" || fail "restore extract failed"
+	check_extracted_links "$_tdir/extract"
+	[ -e "$_tdir/extract/$_base" ] || fail "backup archive does not contain expected entry $_base"
+	_old="${_target}.old.$$"
+	if [ -e "$_target" ]; then
+		mv "$_target" "$_old"
+	fi
+	if ! mv "$_tdir/extract/$_base" "$_target"; then
+		if [ -e "$_old" ]; then mv "$_old" "$_target"; fi
+		fail "restore swap failed"
+	fi
+	rm -rf "$_old"
+	append_log "INFO: restored $_id config from $_file"
+	printf '{"ok":true,"id":"%s"}\n' "$(json_esc "$_id")"
+}
+
+start_autostart_set() {
+	_mode="$1" # all | nonusb | usb
+	_usb=$(detect_usb_root 2>/dev/null || true)
+	if [ "$_mode" = "all" ] || [ "$_mode" = "nonusb" ]; then
+		for _id in threat-guard notify-hub; do
+			if [ "$(get_autostart "$_id")" = "1" ]; then
+				service_action_dispatch start "$_id" || append_log "WARN: boot start failed for $_id"
+			fi
+		done
+	fi
+	if [ -n "$_usb" ] && { [ "$_mode" = "all" ] || [ "$_mode" = "usb" ]; }; then
+		for _id in $USB_START_ORDER; do
+			if [ "$(get_autostart "$_id")" = "1" ]; then
+				load_pkg_meta "$_id"
+				if pkg_is_installed "$_id" "$_usb"; then
+					service_action_dispatch start "$_id" || append_log "WARN: start failed for $_id"
+				fi
+			fi
+		done
+	fi
+}
+
+stop_usb_services() {
+	for _id in $USB_STOP_ORDER; do
+		if pkg_running_pid "$_id" >/dev/null 2>&1; then
+			service_action_dispatch stop "$_id" || append_log "WARN: stop failed for $_id"
+		fi
+	done
+}
+
+prune_jobs() {
+	_keep="${1:-5}"
+	_old=$(ls -1t "$JOBS_DIR"/*.status 2>/dev/null | awk -v k="$_keep" 'NR>k' || true)
+	for _sf in $_old; do
+		_lf="${_sf%.status}.log"
+		rm -f "$_sf" "$_lf"
+	done
+	cap_all_run_logs
+}
+
+cmd_job_status() {
+	_jid="$1"
+	valid_job_id "$_jid" || fail "invalid job_id"
+	_sf="$JOBS_DIR/${_jid}.status"
+	_lf="$JOBS_DIR/${_jid}.log"
+	[ -r "$_sf" ] || fail "job not found: $_jid"
+	_state=unknown
+	_action=
+	_id=
+	_code=0
+	_started=0
+	_finished=0
+	_pid=0
+	while IFS= read -r _line; do
+		case "$_line" in
+			state=*) _state=${_line#state=} ;;
+			action=*) _action=${_line#action=} ;;
+			id=*) _id=${_line#id=} ;;
+			exit_code=*) _code=${_line#exit_code=} ;;
+			started=*) _started=${_line#started=} ;;
+			finished=*) _finished=${_line#finished=} ;;
+			pid=*) _pid=${_line#pid=} ;;
+		esac
+	done < "$_sf"
+	if [ "$_state" = "running" ] && ! pid_alive "$_pid"; then
+		_state=error
+	fi
+	_log=
+	if [ -r "$_lf" ]; then
+		_log=$(tail -n 100 "$_lf" | redact_secrets)
+	fi
+	printf '{"ok":true,"job_id":"%s","state":"%s","action":"%s","id":"%s","exit_code":%s,"started":%s,"finished":%s,"log":"%s"}\n' \
+		"$(json_esc "$_jid")" "$(json_esc "$_state")" "$(json_esc "$_action")" "$(json_esc "$_id")" \
+		"${_code:-0}" "${_started:-0}" "${_finished:-0}" "$(json_esc "$_log")"
+}
+
+cmd_async() {
+	_act="${1:-}"
+	_id="${2:-}"
+	_arg="${3:-}"
+	case "$_act" in
+		install|install-local|update|rollback|remove|start|stop|restart|backup|restore) ;;
+		*) fail "action not allowed for async: $_act" ;;
+	esac
+	require_pkg_id "$_id"
+	ensure_dirs
+	prune_jobs 4
+	_now=$(date +%s)
+	_jid="${_act}-${_id}-${_now}-$$"
+	_sf="$JOBS_DIR/${_jid}.status"
+	_lf="$JOBS_DIR/${_jid}.log"
+	: > "$_lf"
+	chmod 0600 "$_lf"
+	{
+		printf 'state=running\naction=%s\nid=%s\nexit_code=0\nstarted=%s\nfinished=0\npid=0\n' \
+			"$_act" "$_id" "$_now"
+	} > "$_sf"
+	chmod 0600 "$_sf"
+
+	# Detached worker; caller holds no lock.
+	(
+		set +e
+		_self="$SCRIPT_DIR/$(basename "$0")"
+		if [ -n "$_arg" ]; then
+			"$_self" "$_act" "$_id" "$_arg" >> "$_lf" 2>&1
+		else
+			"$_self" "$_act" "$_id" >> "$_lf" 2>&1
+		fi
+		_rc=$?
+		_fin=$(date +%s)
+		if [ "$_rc" -eq 0 ]; then _st=ok; else _st=error; fi
+		if [ "$(wc -l < "$_lf" 2>/dev/null || echo 0)" -gt 200 ]; then
+			tail -n 200 "$_lf" > "$_lf.tmp.$$" && mv "$_lf.tmp.$$" "$_lf"
+		fi
+		{
+			printf 'state=%s\naction=%s\nid=%s\nexit_code=%s\nstarted=%s\nfinished=%s\npid=%s\n' \
+				"$_st" "$_act" "$_id" "$_rc" "$_now" "$_fin" "$$"
+		} > "$_sf.tmp.$$" && mv "$_sf.tmp.$$" "$_sf"
+	) 9>&- </dev/null >/dev/null 2>&1 &
+	_wpid=$!
+	{
+		printf 'state=running\naction=%s\nid=%s\nexit_code=0\nstarted=%s\nfinished=0\npid=%s\n' \
+			"$_act" "$_id" "$_now" "$_wpid"
+	} > "$_sf.tmp.$$" && mv "$_sf.tmp.$$" "$_sf"
+	printf '{"ok":true,"job_id":"%s"}\n' "$(json_esc "$_jid")"
+}
+
+cmd=${1:-status-json}
+if [ "$#" -gt 0 ]; then shift; fi
+
+# Read-only and async dispatch commands run without holding the global lock.
+case "$cmd" in
+	status-json)
+		ensure_dirs
+		cmd_status_json
+		exit 0
+		;;
+	job-status)
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc job-status <job_id>"
+		ensure_dirs
+		cmd_job_status "$1"
+		exit 0
+		;;
+	logs)
+		[ "$#" -ge 1 ] && [ "$#" -le 2 ] || fail "usage: magmucot-svc logs <id> [lines]"
+		ensure_dirs
+		cmd_logs "$1" "${2:-100}"
+		exit 0
+		;;
+	async)
+		[ "$#" -ge 2 ] && [ "$#" -le 3 ] || fail "usage: magmucot-svc async <action> <id> [arg]"
+		cmd_async "$1" "$2" "${3:-}"
+		exit 0
+		;;
+esac
+
+ensure_dirs
+exec 9>"$RUN_DIR/lock"
+
+case "$cmd" in
+	install|update)
+		flock -n 9 || fail "another package operation is already running"
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc $cmd <id>"
+		cmd_install "$1"
+		;;
+	install-local)
+		flock -n 9 || fail "another package operation is already running"
+		[ "$#" -eq 2 ] || fail "usage: magmucot-svc install-local <id> <file>"
+		cmd_install "$1" "$2"
+		;;
+	rollback)
+		flock -n 9 || fail "another package operation is already running"
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc rollback <id>"
+		cmd_rollback "$1"
+		;;
+	remove)
+		flock -n 9 || fail "another package operation is already running"
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc remove <id>"
+		cmd_remove "$1"
+		;;
+	start|stop|restart)
+		flock -x 9
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc $cmd <id>"
+		require_pkg_id "$1"
+		service_action_dispatch "$cmd" "$1"
+		if [ "$cmd" = "start" ] || [ "$cmd" = "restart" ]; then
+			clear_error_state "$1"
+		fi
+		;;
+	diag)
+		flock -x 9
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc diag <id>"
+		require_pkg_id "$1"
+		[ "$1" = "amneziawg" ] || fail "diag is currently supported for amneziawg"
+		[ -x "$AWG_ADDON" ] || fail "amneziawg add-on not installed"
+		"$AWG_ADDON" diag
+		"$AWG_ADDON" check_update || true
+		;;
+	autostart)
+		flock -x 9
+		[ "$#" -eq 2 ] || fail "usage: magmucot-svc autostart <id> <0|1>"
+		require_pkg_id "$1"
+		set_autostart "$1" "$2"
+		printf '{"ok":true,"id":"%s","autostart":%s}\n' "$(json_esc "$1")" "$([ "$2" = "1" ] && echo true || echo false)"
+		;;
+	backup)
+		flock -x 9
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc backup <id>"
+		cmd_backup "$1"
+		;;
+	restore)
+		flock -x 9
+		[ "$#" -eq 2 ] || fail "usage: magmucot-svc restore <id> <file>"
+		cmd_restore "$1" "$2"
+		;;
+	boot)
+		flock -x 9
+		cap_all_run_logs
+		start_autostart_set all
+		;;
+	shutdown)
+		flock -x 9
+		stop_usb_services
+		for _id in notify-hub threat-guard; do
+			if pkg_running_pid "$_id" >/dev/null 2>&1; then
+				service_action_dispatch stop "$_id" || true
+			fi
+		done
+		;;
+	mount)
+		flock -x 9
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc mount <mountpoint>"
+		_mnt=$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")
+		_usb=$(detect_usb_root 2>/dev/null || true)
+		if [ -n "$_usb" ] && [ "$_mnt" = "$_usb" ]; then
+			start_autostart_set usb
+		fi
+		;;
+	unmount)
+		flock -x 9
+		[ "$#" -eq 1 ] || fail "usage: magmucot-svc unmount <mountpoint>"
+		_mnt=$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")
+		_usb=$(detect_usb_root 2>/dev/null || true)
+		if [ -z "$_usb" ] || [ "$_mnt" = "$_usb" ]; then
+			stop_usb_services
+		fi
+		;;
+	*)
+		fail "usage: status-json | install <id> | install-local <id> <file> | update <id> | rollback <id> | remove <id> | start|stop|restart|diag <id> | autostart <id> <0|1> | logs <id> [lines] | backup <id> | restore <id> <file> | boot | shutdown | mount|unmount <mnt> | async <action> <id> [arg] | job-status <job_id>"
+		;;
+esac

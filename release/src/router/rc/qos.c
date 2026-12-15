@@ -2886,9 +2886,45 @@ int start_cake(void)
 	snprintf(overheadstr, sizeof(overheadstr), "overhead %d mpu %d", nvram_get_int("qos_overhead"), nvram_get_int("qos_mpu"));
 
 	const char *wan_ifname = wan;
+	const char *ul_prio, *dl_prio, *rtt_opt, *ack_opt, *ul_iso, *dl_iso;
+	char ul_opts[128], dl_opts[160];
+	const char *nv;
 
 	snprintf(nvnat, sizeof (nvnat), "wan%d_nat_x", wan_primary_ifunit());
 	nat = nvram_get_int(nvnat);
+
+	nv = nvram_safe_get("qos_cake_prio");
+	if (!strcmp(nv, "diffserv4")) { ul_prio = "diffserv4"; dl_prio = "diffserv4"; }
+	else if (!strcmp(nv, "diffserv8")) { ul_prio = "diffserv8"; dl_prio = "diffserv8"; }
+	else if (!strcmp(nv, "besteffort")) { ul_prio = "besteffort"; dl_prio = "besteffort"; }
+	else { ul_prio = "diffserv3"; dl_prio = "besteffort"; }
+
+	nv = nvram_safe_get("qos_cake_isolate");
+	if (!strcmp(nv, "triple-isolate")) { ul_iso = "triple-isolate"; dl_iso = "triple-isolate"; }
+	else if (!strcmp(nv, "flows")) { ul_iso = "flows"; dl_iso = "flows"; }
+	else { ul_iso = "dual-srchost"; dl_iso = "dual-dsthost"; }
+
+	nv = nvram_safe_get("qos_cake_rtt");
+	if (!strcmp(nv, "lan")) rtt_opt = "lan";
+	else if (!strcmp(nv, "metro")) rtt_opt = "metro";
+	else if (!strcmp(nv, "regional")) rtt_opt = "regional";
+	else if (!strcmp(nv, "oceanic")) rtt_opt = "oceanic";
+	else if (!strcmp(nv, "satellite")) rtt_opt = "satellite";
+	else if (!strcmp(nv, "interplanetary")) rtt_opt = "interplanetary";
+	else rtt_opt = "internet";
+
+	nv = nvram_safe_get("qos_cake_ack");
+	if (!strcmp(nv, "ack-filter")) ack_opt = "ack-filter";
+	else if (!strcmp(nv, "ack-filter-aggressive")) ack_opt = "ack-filter-aggressive";
+	else ack_opt = "";
+
+	snprintf(ul_opts, sizeof(ul_opts), "%s %s %s %s",
+		(nat ? "nat" : ""), ul_iso, rtt_opt, ack_opt);
+	snprintf(dl_opts, sizeof(dl_opts), "%s %s %s %s %s ingress",
+		(nat ? "nat" : ""),
+		(nvram_match("qos_cake_wash", "0") ? "" : "wash"),
+		dl_iso, rtt_opt,
+		(nvram_match("qos_cake_autorate", "1") ? "autorate-ingress" : ""));
 
 	/* Config parameters */
 	fprintf(f,
@@ -2900,10 +2936,10 @@ int start_cake(void)
 		"DLBW='%s'\n"
 		"OVERHEAD='%s'\n"
 		"FRAMING='%s'\n"
-		"ULPRIOQUEUE='diffserv3'\n"
-		"DLPRIOQUEUE='besteffort'\n"
-		"ULOPTIONS='%s dual-srchost'\n"
-		"DLOPTIONS='%s wash dual-dsthost ingress'\n",
+		"ULPRIOQUEUE='%s'\n"
+		"DLPRIOQUEUE='%s'\n"
+		"ULOPTIONS='%s'\n"
+		"DLOPTIONS='%s'\n",
 
 		wan_ifname,
 		wan_ifname,
@@ -2912,8 +2948,10 @@ int start_cake(void)
 		ibwstr,
 		overheadstr,
 		mode,
-		(nat ? "nat" : ""),
-		(nat ? "nat" : "")
+		ul_prio,
+		dl_prio,
+		ul_opts,
+		dl_opts
 	);
 
 	append_custom_config("cake-qos.conf",f);
@@ -2925,19 +2963,22 @@ int start_cake(void)
 	/* Stop/start rules */
 	fprintf(f,
 		"#!/bin/sh\n"
-		"source /etc/cake-qos.conf\n\n"
+		"source /etc/cake-qos.conf\n"
+		"STATUS=/var/run/cake-qos.status\n\n"
 
 		"case \"$1\" in\n"
 		"start)\n"
+		"ERR=0\n"
 		"# Upload\n"
-		"\ttc qdisc add dev $ULIF root cake $ULPRIOQUEUE $ULBW $OVERHEAD $FRAMING $ULOPTIONS 2>/dev/null\n\n"
+		"\tOUT=$(tc qdisc add dev $ULIF root cake $ULPRIOQUEUE $ULBW $OVERHEAD $FRAMING $ULOPTIONS 2>&1) || { ERR=1; logger -t cake-qos \"egress failed: $OUT\"; }\n\n"
 
 		"# Download\n"
 		"\tip link add name $MIF type ifb 2>/dev/null\n"
 		"\ttc qdisc add dev $DLIF handle ffff: ingress 2>/dev/null\n"
-		"\ttc qdisc add dev $MIF root cake $DLPRIOQUEUE $DLBW $OVERHEAD $FRAMING $DLOPTIONS 2>/dev/null\n"
+		"\tOUT=$(tc qdisc add dev $MIF root cake $DLPRIOQUEUE $DLBW $OVERHEAD $FRAMING $DLOPTIONS 2>&1) || { ERR=1; logger -t cake-qos \"ingress failed: $OUT\"; }\n"
 		"\tip link set $MIF up 2>/dev/null\n"
-		"\ttc filter add dev $DLIF parent ffff: prio 10 matchall action mirred egress redirect dev $MIF 2>/dev/null\n\n"
+		"\tOUT=$(tc filter add dev $DLIF parent ffff: prio 10 matchall action mirred egress redirect dev $MIF 2>&1) || { ERR=1; logger -t cake-qos \"redirect failed: $OUT\"; }\n"
+		"\tif [ \"$ERR\" = 0 ]; then echo \"ok $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)\" > \"$STATUS\"; else echo \"error $(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)\" > \"$STATUS\"; fi\n\n"
 
 		"\t;;\n"
 		"stop)\n"
@@ -2946,6 +2987,7 @@ int start_cake(void)
 		"\ttc qdisc del dev $MIF root 2>/dev/null\n"
 		"\tip link set $MIF down 2>/dev/null\n"
 		"\tip link del dev $MIF 2>/dev/null\n"
+		"\trm -f \"$STATUS\"\n"
 		"\t;;\n"
 		"*)\n"
 		"esac\n");
