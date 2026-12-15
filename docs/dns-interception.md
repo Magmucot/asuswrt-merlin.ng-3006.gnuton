@@ -17,7 +17,7 @@
 
 - В `mangle_setting()` (обычный режим single-WAN / failover) ветка IPv6 ошибочно вызывала `iptables` вместо `ip6tables`, из-за чего добавлялось дублирующее IPv4-правило и не создавалось правило IPv6 NFQUEUE. Исправлено на `ip6tables`.
 - В правилах NFQUEUE (`mangle_setting()` и `mangle_setting2()`, non-HNS ветка) добавлен фильтр `! -o lo`, чтобы локальные ответы `stubby (127.0.1.1:53) → dnsmasq (127.0.0.1)` не проходили лишнюю обработку через userspace NFQUEUE.
-- Вызов `ip6tables-restore /tmp/mangle_rules_ipv6.dnsfilter` выполнялся без `--noflush`, что на RT-BE58U (`!defined(BCM4912)`) полностью очищало таблицу IPv6 `mangle` (включая `POSTROUTING` NFQUEUE, `QOSO*` и `ipv6_ns_drop`) при включении `DNS Director` + IPv6. Исправлено добавлением `--noflush`.
+- Вызов `ip6tables-restore /tmp/mangle_rules_ipv6.dnsfilter` выполнялся без `--noflush`, что на RT-BE58U (`!defined(BCM4912)`) полностью очищало таблицу IPv6 `mangle` (включая `POSTROUTING` NFQUEUE, `QOSO*` и `ipv6_ns_drop`) при включении `DNS Director` + IPv6. Исправлено: `ip6tables-restore --noflush` обновляет только цепочки `DNSFILTERI`/`DNSFILTERF`/`DNSFILTER_DOT` и точки входа DNS Director, не очищая общие цепочки. При повторном запуске правила NFQUEUE добавляются только при их отсутствии (`-C`); выключение анализа убирает это правило. Старые дубли, созданные предыдущей версией, могут сохраняться до чистой перезагрузки.
 
 ## 3. Совместимость со всеми DNS- и VPN-режимами
 
@@ -43,4 +43,4 @@ ip6tables -t mangle -S POSTROUTING | grep NFQUEUE
 iptables -t nat -S PREROUTING | grep DNSFILTER
 ```
 
-Убедитесь, что настройки `DNS Director` сохраняются после перезагрузки, а на вкладке **Локальная сеть → DNS Director** отображается пояснение по порту 53, DoT/DoH и AdGuard Home.
+При включённом анализе проверьте, что повторное применение настроек не увеличивает число правил NFQUEUE, а счётчики QoS продолжают работать. Убедитесь, что настройки `DNS Director` сохраняются после перезагрузки, а на вкладке **Локальная сеть → DNS Director** отображается пояснение по порту 53, DoT/DoH и AdGuard Home.
