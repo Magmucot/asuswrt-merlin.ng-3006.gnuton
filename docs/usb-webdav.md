@@ -1,65 +1,46 @@
-# USB WebDAV on RT-BE58U
+# USB WebDAV (Dufs), Syncthing и rclone на RT-BE58U
 
-The RT-BE58U build includes [Dufs 0.47.0](https://github.com/sigoden/dufs/releases/tag/v0.47.0).
-It serves a single directory over HTTPS using WebDAV and a browser UI. It is
-off by default. It runs separately from the administration UI, AiCloud and
-Samba. It does not import their accounts or permissions.
+Штатный ASUS WebDAV/AiCloud/SmartSync отключён (`WEBDAV=n`, `SMARTSYNCBASE=n`, `NATNL_AICLOUD=n`). Вместо него в прошивку для RT-BE58U встроен [Dufs 0.47.0](https://github.com/sigoden/dufs/releases/tag/v0.47.0) (MIT), а **Syncthing v2.2.0** (MPL-2.0) и **rclone v1.76.1** (MIT) устанавливаются отдельно на USB через **Администрирование → Сервисы**.
 
-## Set up over SSH
+## 1. Управление WebDAV через WebUI (`USB-приложения → WebDAV и Sync`)
 
-Check the router clock and mount a trusted USB disk. Pick a unique volume label
-and a dedicated folder directly under it. A Linux filesystem such as ext4
-supports the ownership and permissions used here. Replace USB_DISK below.
+Страница `Tools_USBWebDAV.asp` позволяет без SSH:
+
+- Включить / отключить / запустить / остановить сервер Dufs.
+- Выбрать **одну выделенную папку** вида `/tmp/mnt/VOLUME/FOLDER` (доступ к корню `/`, `/jffs` и символическим ссылкам запрещён).
+- Выбрать режим `ro` (по умолчанию, только чтение) или `rw` (загрузка и удаление).
+- Настроить порт (по умолчанию `9443`, диапазон `1024–65535`).
+- Просмотреть отпечаток SHA-256 и срок действия TLS-сертификата, перевыпустить сертификат для нового LAN IP.
+- Добавлять и удалять дополнительных пользователей (пароль передаётся через stdin и хранится как SHA-512 хэш `$6$`).
+- Просмотреть последние 100 строк журнала (`/var/run/usb-webdav/log`, в RAM).
+
+При первом включении сгенерированный пароль пользователя `dav` показывается один раз. Сервер работает от непривилегированного UID/GID `65532:65532` и привязывается **только к LAN IPv4**.
+
+> [!WARNING]
+> Не пробрасывайте порт `9443` (или GUI Syncthing `8384`) из интернета. Для удалённого доступа используйте VPN роутера (WireGuard / OpenVPN / AmneziaWG / Tailscale / NetBird).
+
+## 2. Настройка WebDAV по SSH
 
 ```sh
 ls /tmp/mnt
-usb-webdav enable "/tmp/mnt/USB_DISK/WebDAV"
+usb-webdav enable "/tmp/mnt/USB_DISK/WebDAV"       # ro (по умолчанию)
+usb-webdav enable "/tmp/mnt/USB_DISK/WebDAV" rw    # чтение и запись
 usb-webdav status
-```
-
-Save the generated password for user `dav` and the certificate fingerprint.
-Open the displayed URL, for example `https://192.168.50.1:9443/`. Verify the
-self-signed certificate against the fingerprint over SSH before trusting it.
-For clients that require a trusted certificate, import the public certificate
-from `/jffs/configs/usb-webdav/cert.pem`. Keep the private key on the router.
-
-The first command creates a missing folder for UID/GID 65532. Existing folders
-keep their ownership. That account needs directory traversal and read access,
-plus write access for uploads. Do not select system, Entware or backup folders.
-The server binds to the LAN IPv4 address. It makes no firewall changes.
-Do not forward port 9443 from the Internet. For remote use, connect over the
-router VPN and reach its LAN address.
-
-## Access and lifecycle
-
-```sh
-# Allow uploads, overwrites and deletions. This rotates the password and key.
-usb-webdav enable "/tmp/mnt/USB_DISK/WebDAV" rw
-
-# Temporarily stop, then resume with the existing credentials.
 usb-webdav stop
 usb-webdav start
-
-# Disable automatic startup and stop serving. Files on the disk remain intact.
 usb-webdav disable
 ```
 
-Every successful enable generates a new password and a one-year certificate.
-Run enable again after a LAN IP change or before expiration. The default mode
-is `ro`. Startup and mount events resume the saved share. Unmounting its volume
-stops the service. The selection is by mount path, so avoid reusing the same
-label and folder on other drives. Stop is temporary. Disable persists.
-If startup fails, check `/var/run/usb-webdav/log` and permissions.
+Для клиентов, требующих доверенный сертификат, импортируйте публичный `/jffs/configs/usb-webdav/cert.pem`. Приватный ключ остаётся на роутере.
 
-## Build and test
+## 3. Syncthing и rclone (отдельные пакеты на USB)
 
-The ROM installer checks the SHA-256 of the upstream static ARM64 archive before
-extracting it. For offline builds set `DUFS_ARCHIVE` to the absolute path of
-`dufs-v0.47.0-aarch64-unknown-linux-musl.tar.gz`. The MIT license ships under
-`/usr/share/licenses/dufs/`.
+1. Установите **Syncthing** и/или **rclone** через **Администрирование → Сервисы** (`Tools_ServiceCenter.asp`).
+2. **Syncthing**: конфигурация и база данных хранятся **строго на USB** (`<usb>/magmucot/data/syncthing`), GUI привязан только к `http://<lan_ip>:8384` (автообновление и автооткрытие браузера отключены). При извлечении USB сервис корректно останавливается.
+3. **rclone**: удалённые хранилища настраиваются в `/jffs/configs/magmucot/rclone/rclone.conf` (`chmod 600`). В `Tools_USBWebDAV.asp` добавляются задачи с расписанием cron (`cru`), ограничением скорости `--bwlimit`, запуском вручную, просмотром логов (`/var/run/magmucot/rclone.log`, до 200 строк) и историей последних ошибок (`rclone/errors.log`, до 20 строк). Исходный путь строго ограничен `/tmp/mnt/VOLUME/FOLDER`.
 
-On Linux x86-64, extract the matching upstream x86_64 musl archive and run
-`python3 tests/usb-webdav/test.py /path/to/dufs` with OpenSSL in PATH.
-The test checks the binary digest, then uses a temporary folder and loopback
-HTTPS. It simulates NVRAM, mount events and the identity change. On hardware
-verify the UID, access permissions and unplug/replug behavior separately.
+## 4. Сборка и тестирование
+
+Скрипт `release/src/router/rom/dufs/install.sh` проверяет SHA-256 архива `dufs-v0.47.0-aarch64-unknown-linux-musl.tar.gz` (`faf1c961...`). Для офлайн-сборки задайте `DUFS_ARCHIVE`.
+
+На Linux x86-64 тест `python3 tests/usb-webdav/test.py /path/to/dufs` проверяет реальный Dufs (HTTPS, Basic Auth, `PROPFIND`, `ro`/`rw`, отказ на симлинки, `unmount`/`mount`/`disable`). На физическом RT-BE58U требуется отдельная проверка UID `65532` и горячего отключения USB.
