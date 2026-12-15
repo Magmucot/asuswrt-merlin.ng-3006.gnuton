@@ -5332,3 +5332,6 @@ Adaptive_QoS_Desc_2=定義済みの設定を使用して、優先アプリケー
 Adaptive_QoS_Desc_3=現在のネットワーク使用状況に最適なモードを選択してください。
 Table_Info_NoData=合計 _TOTAL_ 件
 Table_Info_FilterData=_MAX_ 件から抽出
+DNS_Intercept_Hint_Title=Port 53 interception & DoT/DoH notes
+DNS_Intercept_Hint_Desc=DNS Director intercepts plain IPv4/IPv6 port 53 traffic and blocks unauthorized DoT (port 853). Plain port 53 interception alone cannot inspect encrypted DoH traffic; enable Prevent Automatic DoH on the WAN page to discourage browser fallback. OpenVPN/WireGuard clients with Exclusive DNS take precedence over DNS Director.
+DNS_Intercept_Hint_AdGuard=When redirecting clients to a custom LAN resolver (e.g., AdGuard Home or Pi-hole on a LAN host), add a No Redirection exception for that host MAC to avoid DNS forwarding loops. Note: DNS Query Interception (dns_dpi) for Traffic Analyzer is controlled automatically via Traffic Analyzer / Bandwidth Monitor.

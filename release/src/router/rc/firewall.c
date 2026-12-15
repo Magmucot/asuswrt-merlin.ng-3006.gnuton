@@ -8387,7 +8387,7 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 #ifdef RTCONFIG_HNS
 		eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass");
 #else
-		eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
+		eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
 #endif
         }
 #endif
@@ -8410,7 +8410,7 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 #ifdef RTCONFIG_HNS
                 eval("ip6tables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass");
 #else
-                eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
+                eval("ip6tables", "-t", "mangle", "-A", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
 #endif
 	}
 #endif //RTCONFIG_DNSQUERY_INTERCEPT
@@ -8479,7 +8479,7 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 			fprintf(fp, "COMMIT\n");
 			fclose(fp);
 
-			eval("ip6tables-restore", "/tmp/mangle_rules_ipv6.dnsfilter");
+			eval("ip6tables-restore", "--noflush", "/tmp/mangle_rules_ipv6.dnsfilter");
 		}
 	}
 #endif /* BCM4912 */
@@ -8732,7 +8732,7 @@ mangle_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 #ifdef RTCONFIG_HNS
                 eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass");
 #else
-                eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
+                eval("iptables", "-t", "mangle", "-A", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass");
 #endif
         }
 #endif
@@ -8755,7 +8755,7 @@ mangle_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 			fprintf(fp, "COMMIT\n");
 			fclose(fp);
 
-			eval("ip6tables-restore", "/tmp/mangle_rules_ipv6.dnsfilter");
+			eval("ip6tables-restore", "--noflush", "/tmp/mangle_rules_ipv6.dnsfilter");
 		}
 	}
 #endif /* BCM4912 */
@@ -8789,7 +8789,7 @@ mangle_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 #ifdef RTCONFIG_HNS
                 eval("ip6tables", "-t", "mangle", "-I", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "2357", "--queue-bypass"); /*first rule*/
 #else
-                eval("ip6tables", "-t", "mangle", "-I", "POSTROUTING", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass"); /*first rule*/
+                eval("ip6tables", "-t", "mangle", "-I", "POSTROUTING", "!", "-o", "lo", "-p", "udp", "--sport", "53", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass"); /*first rule*/
 #endif
 	}
 #endif //RTCONFIG_DNSQUERY_INTERCEPT

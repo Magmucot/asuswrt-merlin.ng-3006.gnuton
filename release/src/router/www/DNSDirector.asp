@@ -552,7 +552,9 @@ function save_sdn_rules() {
 			   different custom servers to use.</p>
 			<br>
 			<p>A few special System options are available in the presets.  "No Redirection" will bypass a global redirection,
-			   and "Router" will force clients to use the router itself as their resolver.
+			   and "Router" will force clients to use the router itself as their resolver.</p>
+			<br>
+			<p><b><#DNS_Intercept_Hint_Title#>:</b> <#DNS_Intercept_Hint_Desc#> <#DNS_Intercept_Hint_AdGuard#></p>
 		</div>
 
 			<!--=====Beginning of Main Content=====-->
