@@ -12643,7 +12643,7 @@ int ej_shown_language_css(int eid, webs_t wp, int argc, char **argv){
 				memset(target, 0, sizeof(target));
 				strncpy(target, follow_info, len);
 
-				if (check_lang_support(key) && strcmp(key,lang))
+				if (webui_lang_available(key) && strcmp(key,lang))
 					websWrite(wp, "<dd><a onclick=\"submit_language(this)\" id=\"%s\">%s</a></dd>", key, target);
 			}
 			else
@@ -12704,7 +12704,7 @@ int ej_language_support_list(int eid, webs_t wp, int argc, char **argv){
 				memset(target, 0, sizeof(target));
 				strncpy(target, follow_info, len);
 
-				if (check_lang_support(key)){
+				if (webui_lang_available(key)){
 					json_object_object_add(lang_support_obj, key, json_object_new_string(target));
 				}					
 			}

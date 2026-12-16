@@ -74,24 +74,55 @@ PKG_ALLOWLIST="adguardhome amneziawg librespeed vnstat syncthing rclone tailscal
 USB_START_ORDER="adguardhome usb-webdav syncthing vnstat tailscale netbird amneziawg"
 USB_STOP_ORDER="amneziawg netbird tailscale vnstat syncthing usb-webdav adguardhome"
 
-json_esc() {
-	# Avoid gsub replacement escape differences in BusyBox awk and mawk.
-	printf '%s\n' "${1:-}" | awk '
+json_encode() {
+	# Read raw arguments, not -v assignments (which unescape backslashes).
+	# Object keys prefixed by # are JSON scalars; @ denotes a string list.
+	awk -- '
+	function escape(s,    i, c, out) {
+		out = ""
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			out = out ((c in esc) ? esc[c] : c)
+		}
+		return out
+	}
 	BEGIN {
 		slash = sprintf("%c", 92)
 		quote = sprintf("%c", 34)
 		for (i = 1; i < 32; i++) esc[sprintf("%c",i)] = sprintf("%su%04x",slash,i)
 		esc[slash] = slash slash; esc[quote] = slash quote
-		esc["\r"] = slash "r"; esc["\t"] = slash "t"
-	}
-	{
-		if (NR > 1) printf "%sn", slash
-		n = length($0)
-		for (i = 1; i <= n; i++) {
-			c = substr($0,i,1)
-			printf "%s", ((c in esc) ? esc[c] : c)
+		esc["\r"] = slash "r"; esc["\t"] = slash "t"; esc["\n"] = slash "n"
+		if (ARGV[1] == "string") {
+			printf "%s", escape(ARGV[2])
+			exit
 		}
-	}'
+		printf "{"
+		for (i = 2; i < ARGC; i += 2) {
+			if (i > 2) printf ","
+			key = ARGV[i]
+			value = ARGV[i+1]
+			type = substr(key, 1, 1)
+			if (type == "#" || type == "@") key = substr(key, 2)
+			printf "\"%s\":", key
+			if (type == "#") printf "%s", value
+			else if (type == "@") {
+				printf "["
+				n = split(value, items, ",")
+				sep = ""
+				for (j = 1; j <= n; j++) if (items[j] != "") {
+					printf "%s\"%s\"", sep, escape(items[j])
+					sep = ","
+				}
+				printf "]"
+			} else printf "\"%s\"", escape(value)
+		}
+		printf "}"
+		exit
+	}' "$@"
+}
+
+json_esc() {
+	json_encode string "${1:-}"
 }
 
 ensure_dirs() {
@@ -291,8 +322,9 @@ get_mem_info() {
 			if (!has_a) a = f + b + c
 			print t, a
 		}' "$MEMINFO_FILE")
-	MEM_TOTAL_KB=$(printf '%s\n' "$_vals" | awk '{print $1}')
-	MEM_AVAIL_KB=$(printf '%s\n' "$_vals" | awk '{print $2}')
+	read -r MEM_TOTAL_KB MEM_AVAIL_KB <<EOF
+$_vals
+EOF
 }
 
 detect_usb_root() {
@@ -361,11 +393,10 @@ jffs_scripts_is_enabled() {
 	[ "$(nvram_get jffs2_scripts)" = "1" ]
 }
 
-# Pure POSIX awk JSON reader for catalog.json (emits key=value lines for one package id).
-catalog_read_pkg() {
-	_target_id="$1"
+# Emit blank-line-separated key=value records in the requested package order.
+catalog_read_packages() {
 	[ -r "$CATALOG_FILE" ] || fail "catalog missing: $CATALOG_FILE"
-	awk -v target="$_target_id" '
+	awk -v target="$*" '
 	function unesc(s,    out, i, c, n) {
 		out = ""
 		n = length(s)
@@ -471,6 +502,8 @@ catalog_read_pkg() {
 		skip_ws()
 		if (substr(doc, pos, 1) != "{") exit 1
 		pos++
+		count = split(target, ids, " ")
+		for (i = 1; i <= count; i++) wanted[ids[i]] = 1
 		found = 0
 		while (pos <= len) {
 			skip_ws()
@@ -507,25 +540,30 @@ catalog_read_pkg() {
 						skip_ws()
 						if (substr(doc, pos, 1) == ",") pos++
 					}
-					if (rec["id"] == target) {
+					if (rec["id"] in wanted) {
+						id = rec["id"]
 						for (i = 1; i <= nk; i++) {
 							kk = keys[i]
-							printf "%s=%s\n", kk, rec[kk]
+							if (kk ~ /^[a-z0-9_]+$/) records[id] = records[id] kk "=" rec[kk] "\n"
 						}
-						found = 1
-						break
+						delete wanted[id]
+						if (++found == count) break
 					}
 					skip_ws()
 					if (substr(doc, pos, 1) == ",") pos++
 				}
-				if (found) break
+				if (found == count) break
 			} else {
 				skip_value()
 			}
 			skip_ws()
 			if (substr(doc, pos, 1) == ",") pos++
 		}
-		exit (found ? 0 : 1)
+		if (found != count) exit 1
+		for (i = 1; i <= count; i++) {
+			if (i > 1) printf "\n"
+			printf "%s", records[ids[i]]
+		}
 	}' "$CATALOG_FILE"
 }
 
@@ -552,11 +590,12 @@ load_pkg_meta() {
 	PKG_RAM_MB=0
 	PKG_UI_PAGE=
 
-	_meta=$(catalog_read_pkg "$PKG_ID") || fail "package $PKG_ID not found in catalog"
-	_old_ifs=$IFS
-	IFS='
-'
-	for _line in $_meta; do
+	if [ "$#" -gt 1 ]; then
+		_meta=$2
+	else
+		_meta=$(catalog_read_packages "$PKG_ID") || fail "package $PKG_ID not found in catalog"
+	fi
+	while IFS= read -r _line; do
 		case "$_line" in
 			name=*) PKG_NAME=${_line#name=} ;;
 			description=*) PKG_DESC=${_line#description=} ;;
@@ -579,8 +618,9 @@ load_pkg_meta() {
 			ram_estimate_mb=*) PKG_RAM_MB=${_line#ram_estimate_mb=} ;;
 			ui_page=*) PKG_UI_PAGE=${_line#ui_page=} ;;
 		esac
-	done
-	IFS=$_old_ifs
+	done <<EOF
+$_meta
+EOF
 
 	# Fallback Entware package names if catalog omitted optional field.
 	if [ -z "$PKG_ENTWARE" ]; then
@@ -918,6 +958,10 @@ read_error_state() {
 }
 
 cmd_status_json() {
+	_catalog=$(catalog_read_packages $PKG_ALLOWLIST) || fail "service catalog is incomplete"
+	_record_separator='
+
+'
 	_arch=$(get_arch)
 	_model=$(get_model)
 	if _usb=$(detect_usb_root 2>/dev/null); then
@@ -934,13 +978,16 @@ cmd_status_json() {
 	if entware_is_ready; then _ent=true; else _ent=false; fi
 	if jffs_scripts_is_enabled; then _jffs_sc=true; else _jffs_sc=false; fi
 
-	printf '{"ok":true,"system":{"arch":"%s","model":"%s","usb_mounted":%s,"usb_path":"%s","usb_free_kb":%s,"jffs_free_kb":%s,"mem_total_kb":%s,"mem_avail_kb":%s,"entware_ready":%s,"jffs_scripts_enabled":%s},"packages":[' \
-		"$(json_esc "$_arch")" "$(json_esc "$_model")" "$_usb_mounted" "$(json_esc "$_usb")" \
-		"$_usb_free" "$_jffs_free" "$MEM_TOTAL_KB" "$MEM_AVAIL_KB" "$_ent" "$_jffs_sc"
+	printf '{"ok":true,"system":'
+	json_encode object arch "$_arch" model "$_model" '#usb_mounted' "$_usb_mounted" usb_path "$_usb" \
+		'#usb_free_kb' "$_usb_free" '#jffs_free_kb' "$_jffs_free" '#mem_total_kb' "$MEM_TOTAL_KB" \
+		'#mem_avail_kb' "$MEM_AVAIL_KB" '#entware_ready' "$_ent" '#jffs_scripts_enabled' "$_jffs_sc"
+	printf ',"packages":['
 
 	_first=1
 	for _id in $PKG_ALLOWLIST; do
-		load_pkg_meta "$_id"
+		load_pkg_meta "$_id" "${_catalog%%"$_record_separator"*}"
+		_catalog=${_catalog#*"$_record_separator"}
 		_inst=false
 		_inst_ver=
 		_auto=$(get_autostart "$_id")
@@ -999,32 +1046,17 @@ cmd_status_json() {
 			fi
 		fi
 
-		_deps_json=$(printf '%s' "$PKG_DEPS" | awk -F, '{
-			for (i=1; i<=NF; i++) if ($i != "") {
-				if (n++) printf ","
-				gsub(/\\/, "\\\\", $i); gsub(/"/, "\\\"", $i)
-				printf "\"%s\"", $i
-			}
-		}')
-		_mods_json=$(printf '%s' "$PKG_MODELS" | awk -F, '{
-			for (i=1; i<=NF; i++) if ($i != "") {
-				if (n++) printf ","
-				gsub(/\\/, "\\\\", $i); gsub(/"/, "\\\"", $i)
-				printf "\"%s\"", $i
-			}
-		}')
 		if [ "$_auto" = "1" ]; then _auto_b=true; else _auto_b=false; fi
 
 		if [ "$_first" = 0 ]; then printf ','; fi
 		_first=0
-		printf '{"id":"%s","name":"%s","description":"%s","description_ru":"%s","category":"%s","state":"%s","installed":%s,"installed_version":"%s","available_version":"%s","update_available":%s,"architecture":"%s","homepage":"%s","license":"%s","dependencies":[%s],"supported_models":[%s],"install_type":"%s","requires_usb":%s,"ram_estimate_mb":%s,"installed_size":%s,"config_path":"%s","service_name":"%s","ui_page":"%s","autostart":%s,"pid":%s,"ram_kb":%s,"error":"%s"}' \
-			"$(json_esc "$_id")" "$(json_esc "$PKG_NAME")" "$(json_esc "$PKG_DESC")" "$(json_esc "$PKG_DESC_RU")" \
-			"$(json_esc "$PKG_CATEGORY")" "$(json_esc "$_state")" "$_inst" \
-			"$(json_esc "$_inst_ver")" "$(json_esc "$PKG_VERSION")" "$_upd_avail" \
-			"$(json_esc "$PKG_ARCH")" "$(json_esc "$PKG_HOMEPAGE")" "$(json_esc "$PKG_LICENSE")" \
-			"$_deps_json" "$_mods_json" "$(json_esc "$PKG_INSTALL_TYPE")" "$PKG_REQUIRES_USB" \
-			"$PKG_RAM_MB" "$PKG_SIZE" "$(json_esc "$PKG_CONFIG_PATH")" "$(json_esc "$PKG_SERVICE_NAME")" \
-			"$(json_esc "$PKG_UI_PAGE")" "$_auto_b" "$_pid" "$_ram" "$(json_esc "$_err")"
+		json_encode object id "$_id" name "$PKG_NAME" description "$PKG_DESC" description_ru "$PKG_DESC_RU" \
+			category "$PKG_CATEGORY" state "$_state" '#installed' "$_inst" installed_version "$_inst_ver" \
+			available_version "$PKG_VERSION" '#update_available' "$_upd_avail" architecture "$PKG_ARCH" \
+			homepage "$PKG_HOMEPAGE" license "$PKG_LICENSE" '@dependencies' "$PKG_DEPS" '@supported_models' "$PKG_MODELS" \
+			install_type "$PKG_INSTALL_TYPE" '#requires_usb' "$PKG_REQUIRES_USB" '#ram_estimate_mb' "$PKG_RAM_MB" \
+			'#installed_size' "$PKG_SIZE" config_path "$PKG_CONFIG_PATH" service_name "$PKG_SERVICE_NAME" \
+			ui_page "$PKG_UI_PAGE" '#autostart' "$_auto_b" '#pid' "$_pid" '#ram_kb' "$_ram" error "$_err"
 	done
 	printf ']}\n'
 }

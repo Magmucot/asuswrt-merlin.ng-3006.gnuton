@@ -25,6 +25,10 @@ repository.
 Supported models and available images can vary between releases; check the
 assets of each [release](https://github.com/Asuswrt-Merlin/asuswrt-merlin.ng-3006.gnuton/releases).
 
+The RT-BE58U image includes English and Russian WebUI dictionaries only.
+An unavailable language saved in an older image falls back to English.
+Other models retain their existing languages.
+
 ## Downloads and firmware updates
 
 - Firmware images: <https://github.com/Asuswrt-Merlin/asuswrt-merlin.ng-3006.gnuton/releases>

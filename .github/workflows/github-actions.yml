@@ -221,13 +221,19 @@ jobs:
         - name: "Build"
           if: matrix.cfg.skip == false
           run: |
-            echo "----- Space available -----"
-            df -h
-            echo "----- I am: $(id) -----"
+            mkdir -p "${ARTIFACTS_DIR}"
+            BUILD_LOG="${ARTIFACTS_DIR}/build.log"
+            {
+              echo "----- Space available -----"
+              df -h
+              echo "----- I am: $(id) -----"
+              echo "----- Files in dir: ${PROJECT_DIR}/release/${SDK} -----"
+              ls -alh "${PROJECT_DIR}/release/${SDK}"
+              echo "----- Debugging env vars -----"
+              env
+            } > "${BUILD_LOG}"
             cd ${PROJECT_DIR}/release/${SDK}
-            echo "----- Files in dir: $(pwd) -----"
-            ls -alh
-            echo "----- Setting toolchains for ${SDK} -----"
+            echo "----- Setting toolchains for ${SDK} -----" | tee -a "${BUILD_LOG}"
             if [[ ${SDK} == "src-rt-5.04axhnd.675x" ]]; then
               source /home/docker/envs/bcm-hnd-ax-4.19.sh
             elif [[ ${SDK} == "src-rt-5.02axhnd.675x" ]]; then
@@ -240,29 +246,40 @@ jobs:
               echo "SDK not supported"
               exit -1
             fi
-            echo "----- hack-ish fix ---------"
+            echo "----- hack-ish fix ---------" | tee -a "${BUILD_LOG}"
             sudo ln -sf /home/docker/am-toolchains/brcm-arm-hnd /opt/toolchains
-            echo "----- Check envs dir ---------"
-
-            ls -alh /home/docker/envs/
-            echo "----- Debugging env vars -----"
-            env
-            echo "------ Setting UI as $UI ---------"
+            {
+              echo "----- Check envs dir ---------"
+              ls -alh /home/docker/envs/
+              echo "------ Setting UI as $UI ---------"
+            } | tee -a "${BUILD_LOG}"
             if [[ ${UI} == "tuf" ]]; then
-              echo "Enabling TUF UI"
+              echo "Enabling TUF UI" | tee -a "${BUILD_LOG}"
               sed -i 's/TUF_UI=n/TUF_UI=y/' ${PROJECT_DIR}/release/src-rt/target.mak
             fi
             if [[ ${UI} == "rog" ]]; then
-              echo "Enabling ROG UI"
+              echo "Enabling ROG UI" | tee -a "${BUILD_LOG}"
               sed -i 's/ROG_UI=n/ROG_UI=y/' ${PROJECT_DIR}/release/src-rt/target.mak
             fi
 
-            echo "----- BUILD ${MODEL}-----"
-            make "${MODEL}"
-            # #### Just for testing ####
-            # mkdir -p "${PROJECT_DIR}/release/${SDK}/image/"
-            # echo "TEST" > "${PROJECT_DIR}/release/${SDK}/image/${MODEL}_${UI}_puresqubi.w"
+            echo "----- BUILD ${MODEL} (full log: ${BUILD_LOG}) -----" | tee -a "${BUILD_LOG}"
+            set +e
+            make "${MODEL}" 2>&1 | tee -a "${BUILD_LOG}" | awk -f "${PROJECT_DIR}/tools/filter-build-log.awk"
+            build_status=${PIPESTATUS[0]}
+            set -e
+            if [[ ${build_status} -ne 0 ]]; then
+              echo "----- build failed; last 80 lines of ${BUILD_LOG} -----"
+              tail -n 80 "${BUILD_LOG}"
+              exit "${build_status}"
+            fi
             
+        - name: "Upload build log"
+          if: always() && matrix.cfg.skip == false
+          uses: actions/upload-artifact@v7
+          with:
+            name: build-log-${{ matrix.cfg.model }}-${{ matrix.cfg.ui }}
+            path: "/project/artifacts/${{ matrix.cfg.model }}-${{ matrix.cfg.ui }}/build.log"
+            if-no-files-found: warn
         - name: "Prepare artifacts"
           if: matrix.cfg.skip == false
           run: |

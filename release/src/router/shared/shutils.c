@@ -676,7 +676,6 @@ void replace_null_to_space(char *str, int len) {
 pid_t
 get_pid_by_process_name(char *name)
 {
-	int i = 0;
 	size_t size = 0;
 	char p_name[128] = {0}, filename[256] = {0};
 	pid_t           pid = -1;
@@ -1781,7 +1780,7 @@ static void put_ulong(strbuf_t *buf, unsigned long int value, int base,
 	zeros = (prec > len) ? prec - len : 0;
 	width -= zeros + len;
 	if (prefix != NULL) {
-		width -= strnlen(prefix, ULONG_MAX);
+		width -= strlen(prefix);
 	}
 	if (!(f & flag_minus)) {
 		if (f & flag_zero) {

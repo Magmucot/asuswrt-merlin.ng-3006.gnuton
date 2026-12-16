@@ -390,6 +390,7 @@ extern int tar_fgetc(FILE *fp);
 #ifdef TRANSLATE_ON_FLY
 
 extern int check_lang_support(char *lang);
+extern int webui_lang_available(char *lang);
 extern int load_dictionary (char *lang, pkw_t pkw);
 extern void release_dictionary (pkw_t pkw);
 extern char* search_desc (pkw_t pkw, char *name);
@@ -398,6 +399,7 @@ extern int get_lang_num();
 //extern char Accept_Language[16];
 #else
 static inline int check_lang_support(char *lang) { return 1; }
+static inline int webui_lang_available(char *lang) { return check_lang_support(lang); }
 #endif //defined TRANSLATE_ON_FLY
 
 extern int http_port;

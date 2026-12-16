@@ -2468,11 +2468,11 @@ def test_26_portable_json() -> None:
                 # Invoke the actual encoder function in isolation, not the CLI
                 # dispatch. A shell argument cannot carry NUL.
                 source = script.read_text()
-                start = source.index("json_esc() {")
-                end = source.index("\n}", start) + 2
+                start = source.index("json_encode() {" if helper == "svc" else "json_esc() {")
+                end = source.index("\n}", source.index("json_esc() {", start)) + 2
                 encoder = source[start:end] + '\njson_esc "$1"\n'
                 label = f"{helper} ({implementation} awk)"
-                for value in ("", 'Отчёт "A" \\ 2026\tdata\r\n', "".join(map(chr, range(1, 32)))):
+                for value in ("", "-v", "key=value", 'Отчёт "A" \\ 2026\tdata\r\n', "".join(map(chr, range(1, 32)))):
                     reply = run_cmd(["/bin/sh", "-c", encoder, helper, value], env=sb.env())
                     escaped = assert_ok(reply, label)
                     assert parse_json('"' + escaped + '"', label) == value, label
@@ -2482,6 +2482,31 @@ def test_26_portable_json() -> None:
             status = parse_json(assert_ok(run_cmd(["/bin/sh", str(webdav), "status-json"], env=sb.env())))
             assert status["share"] == str(share) and not status["running"]
             print(f"JSON roundtrips: {implementation} awk, 8 helpers + WebDAV list/status")
+
+
+def test_27_status_snapshot() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        sb = Sandbox(Path(td))
+        catalog = load_catalog()
+        ids = [pkg["id"] for pkg in catalog["packages"]]
+        catalog["packages"].reverse()
+        package = next(pkg for pkg in catalog["packages"] if pkg["id"] == "adguardhome")
+        package["description_ru"] = 'Музыка "2026" \\ каталог\tтест'
+        sb.catalog.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+        with (sb.run / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = parse_json(assert_ok(sb.svc("status-json", timeout=3)))
+            assert [pkg["id"] for pkg in result["packages"]] == ids
+            adguard = pkg_by_id(result, "adguardhome")
+            assert adguard["description_ru"] == package["description_ru"]
+            assert adguard["dependencies"] == package["dependencies"]
+            assert adguard["supported_models"] == package["supported_models"]
+            (sb.cfg / "autostart.conf").write_text("adguardhome=1\n")
+            package["name"] = "AdGuard Home updated"
+            sb.catalog.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+            result = parse_json(assert_ok(sb.svc("status-json", timeout=3)))
+            adguard = pkg_by_id(result, "adguardhome")
+            assert adguard["autostart"] and adguard["name"] == package["name"]
 
 
 # ---------------------------------------------------------------------------
@@ -2513,6 +2538,7 @@ TESTS = [
     ("24 bounded lifecycle lock and recovery", test_24_lifecycle_lock_timeout),
     ("25 unmount active secondary transfer, stale-marker shutdown", test_25_secondary_transfer_unmount),
     ("26 JSON label roundtrips (host + optional BusyBox awk)", test_26_portable_json),
+    ("27 fresh status with reordered catalog and busy package lock", test_27_status_snapshot),
 ]
 
 

@@ -2434,13 +2434,20 @@ char *config_model_name(char *source, char *find,  char *rep){
 }
 
 #ifdef TRANSLATE_ON_FLY
-/* Whether a language support should be enabled or not.
- * @lang:
- * @return:
- * 	0:	lang should not be supported.
- *     <0:	invalid parameter.
- *     >0:	lang can be supported.
- */
+int webui_lang_available(char *lang)
+{
+#ifdef RTBE58U
+	char dictname[8];
+
+	/* A regional SKU can advertise languages omitted from this image. */
+	if (!lang || strlen(lang) != 2 || !check_lang_support(lang))
+		return 0;
+	snprintf(dictname, sizeof(dictname), "%s.dict", lang);
+	return check_if_file_exist(dictname) != 0;
+#else
+	return check_lang_support(lang);
+#endif
+}
 
 #ifdef RTCONFIG_FORCE_AUTODICT
 int

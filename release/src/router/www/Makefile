@@ -391,6 +391,10 @@ else
 		./gendict.pl $(BUILD_NAME) $$F $(INSTALLDIR)/www/$$F; \
 	done
 endif
+ifeq ($(BUILD_NAME),RT-BE58U)
+	test -s "$(INSTALLDIR)/www/EN.dict" && test -s "$(INSTALLDIR)/www/RU.dict"
+	find "$(INSTALLDIR)/www" -maxdepth 1 -name '*.dict' ! -name EN.dict ! -name RU.dict -exec rm -f {} +
+endif
 	echo " WWW FOR $(BUILD_NAME)"
 
 	rm -rf $(INSTALLDIR)/www/images/New_ui/asustitle_ie6.png

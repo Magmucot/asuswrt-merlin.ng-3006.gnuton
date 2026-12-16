@@ -608,6 +608,9 @@ endif
 
 ifeq ($(or $(RTCONFIG_GEARUPPLUGIN), $(RTCONFIG_UUPLUGIN)), y)
 OBJS += $(if $(wildcard uu_utils.c),uu_utils.o,prebuild/uu_utils.o)
+else
+# The prebuilt libwebapi.so still references gu_support_status().
+OBJS += uu_utils_stub.o
 endif
 
 ifeq ($(RTCONFIG_MXL_826XX),y)
