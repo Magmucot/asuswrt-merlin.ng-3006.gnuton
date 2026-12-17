@@ -1024,7 +1024,7 @@ html[data-webui-theme="modern"][data-webui-skin="wrt6"] .edit_btn:hover {
 	border-color: var(--wrt6-link);
 }
 
-html[data-webui-theme="modern"][data-webui-skin="wrt6"] #tabMenu {
+html[data-webui-theme="modern"][data-webui-skin="wrt6"] #tabMenu:not(:empty) {
 	border-bottom: 1px solid var(--wrt6-border-soft);
 	margin-bottom: 10px;
 	overflow-x: auto;

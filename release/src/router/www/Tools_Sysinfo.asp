@@ -1087,7 +1087,7 @@ function show_aiboard_info() {
 					<tr><th id="mag_si_usb_th">USB Storage</th><td id="mag_si_usb">-</td></tr>
 					<tr><th id="mag_si_dns_th">DNS Stack</th><td id="mag_si_dns">-</td></tr>
 					<tr><th id="mag_si_vpn_th">VPN Interfaces</th><td id="mag_si_vpn">-</td></tr>
-					<tr id="mag_si_svc_row"><th id="mag_si_svc_th">Quick Links</th><td><a id="mag_si_svc_link" href="Tools_ServiceCenter.asp" style="text-decoration:underline;">Service Center</a> &nbsp;|&nbsp; <a id="mag_si_traffic_link" href="Tools_TrafficStats.asp" style="text-decoration:underline;">Traffic Stats</a> &nbsp;|&nbsp; <a id="mag_si_speed_link" href="Tools_Speedtest.asp" style="text-decoration:underline;">Speedtest</a></td></tr>
+					<tr id="mag_si_svc_row"><th id="mag_si_svc_th">Quick Links</th><td><a id="mag_si_svc_link" href="Tools_ServiceCenter.asp" style="text-decoration:underline;">Service Center</a> &nbsp;|&nbsp; <a id="mag_si_traffic_link" href="Tools_TrafficStats.asp" style="text-decoration:underline;">Traffic Stats</a></td></tr>
 				</table>
 				</td>
 			</tr>
@@ -1120,7 +1120,6 @@ function show_aiboard_info() {
 		document.getElementById("mag_si_svc_th").textContent = "Быстрые ссылки";
 		document.getElementById("mag_si_svc_link").textContent = "Центр сервисов";
 		document.getElementById("mag_si_traffic_link").textContent = "Статистика трафика";
-		document.getElementById("mag_si_speed_link").textContent = "Тест скорости";
 	}
 	var magTimer = null, magBusy = false, magGone = false, magDelay = 10000;
 	function onOff(value) {

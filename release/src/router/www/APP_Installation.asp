@@ -546,14 +546,16 @@ function show_apps(){
 	//show default Apps
 	for(var i = 0; i < default_apps_array.length; i++){
 		htmlcode += '<tr><td align="center" class="app_table_radius_left" style="width:85px">';
+		var isModem = default_apps_array[i][1] == "Advanced_Modem_Content.asp";
+		var switchModem = isModem && wan_unit_orig != usb_index && usb_index != -1;
 		//Viz modified to CSS sprites : htmlcode += '<img style="margin-top:0px;" src="/images/New_ui/USBExt/'+ default_apps_array[i][3] +'" style="cursor:pointer" onclick="location.href=\''+ default_apps_array[i][1] +'\';">';
-		if(i == 3 && wan_unit_orig != usb_index && usb_index != -1){
+		if(switchModem){
 			htmlcode += '<div id="'+default_apps_array[i][3]+'" class="app_list" style="cursor:pointer" onclick="go_modem_page('+usb_index+');"></div>';
 		}
 		else
 			htmlcode += '<div id="'+default_apps_array[i][3]+'" class="app_list" style="cursor:pointer" onclick="location.href=\''+ default_apps_array[i][1] +'\';"></div>';
 		htmlcode += '</td><td class="app_table_radius_right" style="width:350px;">\n';
-		if(i == 3 && wan_unit_orig != usb_index && usb_index != -1){
+		if(switchModem){
 			htmlcode += '<div class="app_name"><a style="text-decoration: underline; cursor:pointer;" onclick="go_modem_page('+usb_index+');">'+ default_apps_array[i][0] + '</a></div>\n';
 		}
 		else{
@@ -562,7 +564,7 @@ function show_apps(){
 			else
 				htmlcode += '<div class="app_name">' + default_apps_array[i][0] + '</div>\n';
 		}
-		if(i ==3){
+		if(isModem){
 			htmlcode += '<div class="app_desc">' + default_apps_array[i][2] + ' <a href="https://www.asus.com/event/networks_3G4G_support/" target="_blank" style="text-decoration:underline;"><#Support#></a></div>\n';
 		}
 		else{
@@ -571,25 +573,6 @@ function show_apps(){
 		htmlcode += '<div style="margin-top:10px;"></div><br/><br/></td></tr>\n';
 	}
 
-	// Firmware pages are not Download Master packages. Keep default app indices intact.
-	if (based_modelid == "RT-BE58U" && usb_support && re_mode != "1") {
-		var ruApps = ui_lang == "RU";
-		var storageApps = [
-			{ id: "dufs", page: "Tools_USBWebDAV.asp", name: "Dufs (WebDAV)", icon: "0%",
-				desc: ruApps ? "Доступ по HTTPS к выделенной папке на USB-накопителе." : "Share a dedicated USB folder over HTTPS." },
-			{ id: "syncthing", page: "Tools_Syncthing.asp", name: "Syncthing", icon: "63%",
-				desc: ruApps ? "Синхронизация файлов между устройствами." : "Synchronize files between devices." },
-			{ id: "rclone", page: "Tools_Rclone.asp", name: "rclone", icon: "75%",
-				desc: ruApps ? "Копирование файлов с USB в удалённое хранилище." : "Copy files from USB to remote storage." }
-		];
-		for (var appIndex = 0; appIndex < storageApps.length; appIndex++) {
-			var app = storageApps[appIndex];
-			htmlcode += '<tr><td align="center" class="app_table_radius_left" style="width:85px">' +
-				'<a data-app="' + app.id + '" class="app_list" style="display:inline-block;background-position:0% ' + app.icon + ';" aria-hidden="true" tabindex="-1" href="' + app.page + '"></a></td>' +
-				'<td class="app_table_radius_right" style="width:350px;"><div class="app_name"><a style="text-decoration: underline;" href="' + app.page + '">' + app.name + '</a></div>' +
-				'<div class="app_desc">' + app.desc + '</div><div style="margin-top:10px;"></div><br/><br/></td></tr>';
-		}
-	}
 	// show all apps
 	for(var i = 0; i < apps_array.length; i++){
 		if(apps_array[i][0] == "DM2_Utility")
@@ -955,7 +938,6 @@ function go_modem_page(usb_unit_flag){
 	document.act_form.action_mode.value = "change_wan_unit";
 	document.act_form.target = "";
 	document.act_form.submit();
-	location.herf = default_apps_array[3][1];
 }
 function check_usb_app_dev(){
 	get_app_dev_info(function(usbAppDevInfo){

@@ -47,13 +47,13 @@ function show_upnp() {
 	var Hours, Minutes, Seconds;
 
 	code = '<table width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable_table">';
-	code += '<thead><tr><td colspan="6">UPNP, NAT-PMP and PCP forwards</td></tr></thead>';
-	code += '<tr><th width="8%">Proto</th>';
-	code += '<th width="8%">Port</th>';
-	code += '<th width="17%">Redirect to</th>';
-	code += '<th width="12%">Local Port</th>';
-	code += '<th width="13%">Time left</th>';
-	code += '<th width="42%">Description</th>';
+	code += '<thead><tr><td colspan="6">' + (ui_lang == "RU" ? "Переадресация через UPnP, NAT-PMP и PCP" : "UPNP, NAT-PMP and PCP forwards") + '</td></tr></thead>';
+	code += '<tr><th width="8%">' + (ui_lang == "RU" ? "Протокол" : "Proto") + '</th>';
+	code += '<th width="8%">' + (ui_lang == "RU" ? "Порт" : "Port") + '</th>';
+	code += '<th width="17%">' + (ui_lang == "RU" ? "Устройство" : "Redirect to") + '</th>';
+	code += '<th width="12%">' + (ui_lang == "RU" ? "Локальный порт" : "Local Port") + '</th>';
+	code += '<th width="13%">' + (ui_lang == "RU" ? "Осталось" : "Time left") + '</th>';
+	code += '<th width="42%">' + (ui_lang == "RU" ? "Описание" : "Description") + '</th>';
 	code += '</tr>';
 
 	if (upnparray.length > 1) {
@@ -79,7 +79,7 @@ function show_upnp() {
 			code += '</tr>';
 		}
 	} else {
-		code += '<tr><td colspan="6"><span>No active UPNP forward.</span></td></tr>';
+		code += '<tr><td colspan="6"><span>' + (ui_lang == "RU" ? "Нет активных правил переадресации UPnP." : "No active UPNP forward.") + '</span></td></tr>';
 	}
 
 	code += '</tr></table>';
@@ -91,13 +91,13 @@ function show_vserver() {
 	var code, i, line;
 
 	code = '<table width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable_table">';
-	code += '<thead><tr><td colspan="6">Virtual Servers</td></tr></thead>';
-	code += '<tr><th width="20%">Source</th>';
-	code += '<th width="10%">Proto</th>';
-	code += '<th width="15%">Port range</th>';
-	code += '<th width="20%">Redirect to</th>';
-	code += '<th width="15%">Local Port</th>';
-	code += '<th width="20%">Chain</th>';
+	code += '<thead><tr><td colspan="6">' + (ui_lang == "RU" ? "Виртуальные серверы" : "Virtual Servers") + '</td></tr></thead>';
+	code += '<tr><th width="20%">' + (ui_lang == "RU" ? "Источник" : "Source") + '</th>';
+	code += '<th width="10%">' + (ui_lang == "RU" ? "Протокол" : "Proto") + '</th>';
+	code += '<th width="15%">' + (ui_lang == "RU" ? "Диапазон портов" : "Port range") + '</th>';
+	code += '<th width="20%">' + (ui_lang == "RU" ? "Устройство" : "Redirect to") + '</th>';
+	code += '<th width="15%">' + (ui_lang == "RU" ? "Локальный порт" : "Local Port") + '</th>';
+	code += '<th width="20%">' + (ui_lang == "RU" ? "Цепочка" : "Chain") + '</th>';
 	code += '</tr>';
 
 	if (vserverarray.length > 1) {
@@ -113,7 +113,7 @@ function show_vserver() {
 			code += '</tr>';
 		}
 	} else {
-		code += '<tr><td colspan="6"><span>No active port forwards.</span></td></tr>';
+		code += '<tr><td colspan="6"><span>' + (ui_lang == "RU" ? "Нет активных правил переадресации портов." : "No active port forwards.") + '</span></td></tr>';
 	}
 
 	code += '</tr></table>';

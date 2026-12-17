@@ -2,7 +2,7 @@
 
 # Please increment whenever updater behavior or feed compatibility changes.
 # SCRIPT_VERSTAG format: YYMMDDHH
-readonly SCRIPT_VERSTAG="26112413"
+readonly SCRIPT_VERSTAG="26121714"
 
 wget_options="-q -t 2 -T 30"
 
@@ -23,6 +23,10 @@ current_base=$(nvram get firmver | sed "s/\.//g")
 current_firm=$(nvram get buildno | cut -d. -f1)
 current_buildno=$(nvram get buildno | cut -d. -f2)
 current_extendno="$(nvram get extendno | awk -F'[_-]' '{print $1}')"
+# A development build can have EXTENDNO=beta3 instead of a numeric patch.
+case "$current_extendno" in
+	alpha*|beta*) current_extendno=0 ;;
+esac
 current_gnuton="$(nvram get extendno | sed -n 's/.*gnuton\([0-9]\+\).*/\1/p')"
 [ -z "$current_gnuton" ] && current_gnuton=0
 echo "$(nvram get extendno)" | grep -qiE 'beta|alpha' && current_is_beta=1 || current_is_beta=0
@@ -30,7 +34,6 @@ echo "$(nvram get extendno)" | grep -qiE 'beta|alpha' && current_is_beta=1 || cu
 # get firmware information
 forsq=$(nvram get apps_sq)
 model=$(nvram get productid)
-model="$model#"
 
 # This repo has no separate test feed: use the main 3006 feed for both paths.
 if [ "$forsq" == "1" ]; then
@@ -44,15 +47,22 @@ if [ "$?" != "0" ]; then
 	nvram set webs_state_error=1
 else
 
-	fullver="$(grep "$model" /tmp/wlan_update.txt | tail -n1 | sed 's/.*#FW//')"
-	fullver=$(echo $fullver | sed s/#.*//;)
+	entry=$(awk -F '#' -v model="$model" '$1 == model { entry=$0 } END { print entry }' /tmp/wlan_update.txt)
+	if ! echo "$entry" | grep -Eq '^[-A-Za-z0-9_]+#FW3006[.][0-9]+[.][0-9]+#EXT[0-9]+-gnuton[0-9]+$'; then
+		echo "---- No valid 3006 release for $model ----" >> /tmp/webs_upgrade.log
+		nvram set webs_state_info=""
+		nvram set webs_state_error=1
+		nvram set webs_state_update=1
+		exit 0
+	fi
+	fullver=${entry#*#FW}
+	fullver=${fullver%%#*}
 	firmbase=$(echo $fullver | cut -d. -f1)
 	firmver=$(echo $fullver | cut -d. -f2)
 	buildno=$(echo $fullver | cut -d. -f3)
 
-	extendno="$(grep "$model" /tmp/wlan_update.txt | tail -n1 | sed 's/.*#EXT//')"
-	extendno=$(echo $extendno | sed s/#.*//;)
-	lextendno=$(echo $extendno | sed s/-g.*//;)
+	extendno=${entry##*#EXT}
+	lextendno=${extendno%%-*}
 
 	new_gnuton="$(echo $extendno | sed -n 's/.*gnuton\([0-9]\+\).*/\1/p')"
 	[ -z "$new_gnuton" ] && new_gnuton=0

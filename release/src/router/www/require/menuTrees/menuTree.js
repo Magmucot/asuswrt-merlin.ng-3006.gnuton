@@ -138,7 +138,7 @@ define(function(){
 					{url: "TrafficAnalyzer_Statistic.asp", tabName: "<#Statistic#>"},
 					{url: "AdaptiveQoS_TrafficLimiter.asp", tabName: "Traffic Limiter"},
 					magmucotTrafficFirst ? legacyTrafficTab : magmucotTrafficTab,
-					{url: "Tools_Speedtest.asp", tabName: "<#Magmucot_Speedtest#>"},
+					{url: "Tools_Speedtest.asp", tabName: "__HIDE__"},
                                         {url: "NULL", tabName: "__INHERIT__"}
 				] 
 			},
@@ -361,7 +361,7 @@ define(function(){
 					{url: "Main_IPTStatus_Content.asp", tabName: "<#menu5_7_5#>"},
 					{url: "Main_AdslStatus_Content.asp", tabName: "<#menu_dsl_log#>"},
 					{url: "Main_ConnStatus_Content.asp", tabName: "<#Connections#>"},
-					{url: "Main_Security_Change_Notification.asp", tabName: "Security Update Notification"},
+					{url: "Main_Security_Change_Notification.asp", tabName: ui_lang == "RU" ? "Уведомления безопасности" : "Security Update Notification"},
 					/* {url: "###Main_ConnStatus_Content.asp", tabName: "Captive Portal Connection Log"}, */
 					{url: "NULL", tabName: "__INHERIT__"}
 				]
@@ -545,6 +545,7 @@ define(function(){
 				var retArray = [];
 
 				/* By RC Support */
+				if(noaidisk_support) retArray.push("aidisk.asp");
                 if(isSupport("ark_iam")){
                     retArray.push("AiProtection_MaliciousSitesBlocking.asp");
                     retArray.push("AiProtection_InfectedDevicePreventBlock.asp");
@@ -566,8 +567,6 @@ define(function(){
 					retArray.push("Tools_TrafficStats.asp");
 					retArray.push("Tools_Speedtest.asp");
 					retArray.push("Tools_ThreatGuard.asp");
-				} else {
-					retArray.push("TrafficAnalyzer_Statistic.asp");
 				}
 
 				// Check USB capability, not whether a drive is already mounted.

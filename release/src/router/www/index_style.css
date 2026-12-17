@@ -1058,14 +1058,37 @@ width:122px;
 	display: flex;
 	align-items: center;
 }
-#tabMenu {
+/* Empty menus must allow the network map's vertical margins to collapse. */
+#tabMenu .tabStrip {
+	min-width: 0;
+	max-width: 760px;
 	overflow-x: auto;
-	overflow-y: hidden;
-	scrollbar-width: thin;
+	scrollbar-width: none;
 }
-#tabMenu > div,
-#tabMenu > div > table {
-	min-width: max-content;
+#tabMenu .tabStrip::-webkit-scrollbar { display: none; }
+#tabMenu .tabStrip > table {
+	width: max-content;
+	white-space: nowrap;
+}
+#tabMenu.tabOverflow {
+	display: flex;
+	max-width: 760px;
+	box-sizing: border-box;
+	margin-bottom: 0;
+}
+#tabMenu .tabArrow {
+	flex: 0 0 28px;
+	padding: 0;
+	border: 0;
+	border-radius: 4px;
+	background: var(--wm-surface-alt, #2F3A3E);
+	color: var(--wm-text, white);
+	font-size: 24px;
+	cursor: pointer;
+}
+#tabMenu .tabArrow:disabled {
+	opacity: .45;
+	cursor: default;
 }
 .submenuBlock{
 	margin-bottom: -10px;

@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   dispatch:
+    # Fork builds are published on their own Releases page.
+    if: github.repository == 'Asuswrt-Merlin/asuswrt-merlin.ng-3006.gnuton'
     runs-on: ubuntu-24.04
     steps:
       # WEBSITE_DISPATCH_MODE selects "app" or "pat". The fine-grained PAT is

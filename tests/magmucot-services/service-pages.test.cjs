@@ -209,6 +209,13 @@ for (const lang of ['EN', 'RU']) {
     v.answer('adguard_status', running);
     assert(!el.ag_btn_stop.disabled && !el.ag_link_webui.hidden);
   });
+  test(lang + ' Service Center: installed LibreSpeed links to its test', () => {
+    const v = load(center, lang);
+    const data = status(true);
+    Object.assign(data.packages.find(p => p.id === 'librespeed'), {installed:true, state:'installed'});
+    v.answer('status', data);
+    assert(v.elements.sc_pkg_grid.innerHTML.includes('href="Tools_Speedtest.asp#librespeed"'));
+  });
   for (const ready of [false, true]) {
     test(lang + ' Service Center: settings links before installation, USB=' + ready, () => {
       const v = load(center, lang);
@@ -217,7 +224,7 @@ for (const lang of ['EN', 'RU']) {
       assert.equal(cards.length, packages.length);
       for (const [id, [file, , hash = '']] of Object.entries(pages)) {
         const card = cards.find(c => c.includes('data-pkg="' + id + '"'));
-        assert(card?.includes('href="' + file + hash + '"'), 'missing link for ' + id);
+        assert.equal(card?.includes('href="' + file + hash + '"'), id !== 'librespeed', id);
       }
     });
   }
@@ -262,18 +269,21 @@ function navigation(lang, flags = {}) {
 
 for (const lang of ['EN', 'RU']) {
   for (const rog_support of [false, true]) {
-    test(lang + ' standard menu: direct selection and three USB application cards, ROG flag=' + rog_support, () => {
+    test(lang + ' standard menu: direct selection without duplicate USB application cards, ROG flag=' + rog_support, () => {
       const nav = navigation(lang, {rog_support});
       for (const file of routes) {
         assert(nav.tree.list.some(group => group.tab.some(t => t.url === file)), 'missing menu route: ' + file);
         const {menus, tabs} = nav.render(file);
         assert(menus.includes('menuClicked'), file + ': parent section was not selected');
+        if (file === pages.librespeed[0]) {
+          assert.equal(tabs, '', 'speed test is available only through the installed service');
+          continue;
+        }
         assert.equal(tabs.match(/class="tabClicked"[^>]+data-url="([^"]+)"/)?.[1], file);
         assert.equal(tabs.split('data-url="' + file + '"').length, 2, file + ': duplicate tab');
       }
       for (const id of ['usb-webdav', ...syncIds]) {
-        const card = nav.cards.split('<tr>').find(row => row.includes('data-app="' + (id === 'usb-webdav' ? 'dufs' : id) + '"'));
-        assert.equal(card?.split('href="' + pages[id][0] + '"').length, 3, 'expected icon + text links: ' + id);
+        assert(!nav.cards.includes(pages[id][0]), 'duplicate USB card: ' + id);
       }
       assert(!nav.session.has('menuList.' + lang + '.rt-be58u-services-v1'), 'pre-upgrade cache reused');
     });

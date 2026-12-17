@@ -414,7 +414,7 @@
         function localizeQosOptions() {
             if (document.form.preferred_lang.value !== 'RU')
                 return;
-            var labels = document.querySelectorAll('#cake_adv_tr [data-ru], #qos_hwaccel_warn_tr [data-ru]');
+            var labels = document.querySelectorAll('[data-ru]');
             for (var i = 0; i < labels.length; i++)
                 labels[i].textContent = labels[i].getAttribute('data-ru');
         }
@@ -2209,9 +2209,9 @@
                                                                     </li>
                                                                     <li id="cake_desc">
                                                                         <div style="font-weight:bolder;font-size:14px;">
-                                                                            Cake
+                                                                            CAKE
                                                                         </div>
-                                                                        <div>Automatic queue management algorithm that takes care of ensuring fairness in traffic queueing without requiring manual configuration.
+                                                                        <div data-ru="CAKE автоматически распределяет пропускную способность между потоками трафика.">Automatic queue management algorithm that takes care of ensuring fairness in traffic queueing without requiring manual configuration.
                                                                         </div>
                                                                     </li>
                                                                     <li id="hw_aqm_desc">
@@ -2299,21 +2299,21 @@
                                                                                                       style="display:none;" class="hintstyle"
                                                                                                       href="javascript:void(0);"
                                                                                                       onClick="openHint(50, 32);"><label
-                                                            for="cake_type">Cake</label></a>
+                                                            for="cake_type">CAKE</label></a>
                                                         <input id="hw_aqm_type" name="qos_type_radio" value="8"
                                                                onClick="change_qos_type(this.value);" style="display: none;" type="radio" <% nvram_match("qos_type", "8","checked"); %>><label
                                                             for="hw_aqm_type" style="display:none;">HW AQM</label>
                                                     </td>
                                                 </tr>
                                                 <tr id="qos_overhead_tr" style="display:none">
-                                                    <th><a class="hintstyle" href="javascript:void(0);" onClick="openHint(50, 28);">WAN packet overhead</a></th>
+                                                    <th><a class="hintstyle" href="javascript:void(0);" onClick="openHint(50, 28);" data-ru="Накладные расходы WAN (байт)">WAN packet overhead</a></th>
                                                     <td colspan="2">
                                                        <input type="text" maxlength="4" class="input_6_table" name="qos_overhead" id="qos_overhead" onKeyPress="return validator.isNumber(this,event);" onblur="validator.numberRange(this, -64, 256);" value="<% nvram_get("qos_overhead"); %>" style="float:left;">
                                                        <img id="ovh_pull_arrow" class="pull_arrow" height="14px;" src="/images/unfold_more.svg" onclick="pullOverheadList(this);">
                                                        <div id="overhead_presets_list" style="margin-top:25px;height:auto;" class="dns_server_list_dropdown"></div>
                                                        <label id="qos_mpu_label" style="display:none;float:left;margin-left:25px;margin-right:5px;">MPU:</label>
                                                        <input type="text" maxlength="4" class="input_6_table" name="qos_mpu" id="qos_mpu" onKeyPress="return validator.isNumber(this,event);" onblur="validator.numberRange(this, 0, 256);" value="<% nvram_get("qos_mpu"); %>" style="display:none;float:left;">
-                                                       <label id="qos_atm_label" style="float:left;margin-left:25px;margin-right:5px;">Mode:</label>
+                                                       <label id="qos_atm_label" data-ru="Режим:" style="float:left;margin-left:25px;margin-right:5px;">Mode:</label>
                                                         <select name="qos_atm" id="qos_atm" class="input_option">
                                                             <option <% nvram_match("qos_atm","0","selected"); %> value="0">Normal</option>
                                                             <option <% nvram_match("qos_atm","1","selected"); %> value="1">ATM</option>
@@ -2324,8 +2324,8 @@
                                                 <tr id="qos_hwaccel_warn_tr" style="display:none">
                                                     <td colspan="3" style="padding:6px 10px;">
                                                         <div style="padding:6px 10px; border-left:3px solid var(--wm-warning, #FFCC00); background:rgba(255, 204, 0, 0.08); color:var(--wm-warning, #FFCC00); font-size:12px; line-height:1.45;">
-                                                            <span id="qos_hwaccel_warn_txt" data-ru="Этот режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner). Проверить состояние:">This QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner). Check status:</span>
-                                                            <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;" data-ru="Локальная сеть → Управление коммутатором">LAN → Switch Control</a>.
+                                                            <span id="qos_hwaccel_warn_txt" data-ru="В этом режиме QoS отключает Flow Cache и аппаратное ускорение.">This QoS mode disables Flow Cache and hardware acceleration.</span>
+                                                            <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;" data-ru="Проверить состояние">Check status</a>.
                                                         </div>
                                                     </td>
                                                 </tr>

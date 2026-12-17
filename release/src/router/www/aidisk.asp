@@ -24,6 +24,10 @@ var folderlist = [];
 var page = parseInt('<% get_parameter("page"); %>'-'0');
 
 function initial(){
+	if (noaidisk_support) {
+		location.replace("/APP_Installation.asp");
+		return;
+	}
 	show_menu();
 	document.getElementById("statusframe").style.display = "block";
 	

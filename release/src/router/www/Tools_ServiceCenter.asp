@@ -759,7 +759,7 @@ function renderPackages() {
 		if (canLogs) {
 			html += '<button type="button" class="mag-btn" data-log-id="' + escHtml(id) + '">' + escHtml(tr('Logs', 'Логи')) + '</button>';
 		}
-		if (uiHref) {
+		if (uiHref && (id !== 'librespeed' || (isInstalled && !blockedEnv))) {
 			html += '<a class="mag-btn-link" href="' + escHtml(uiHref) + '">' + escHtml(tr('Open service page', 'Страница сервиса')) + '</a>';
 		}
 		if (isInstalled && daemon) {

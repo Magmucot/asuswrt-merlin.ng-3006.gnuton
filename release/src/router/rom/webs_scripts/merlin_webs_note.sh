@@ -15,7 +15,14 @@ fi
 
 echo "---- $new_firm ----" >> /tmp/webs_note.log
 
-if [ "$(echo $2 | cut -d "_" -f 3)" = "" ]; then
+# Merlin reports either 3006.102_9_1-gnuton1 or 3006_102_9_1-gnuton1.
+if echo "$2" | grep -Eq '^3006[._][0-9]+[._][0-9]+_[0-9]+-gnuton[0-9]+$'; then
+	new_firm=$(echo "$2" | sed -E 's/^3006[._]([0-9]+)[._]/3006_\1./')
+	releasenote_file=${new_firm}_note.txt
+	releasenote_file_US=$releasenote_file
+	fwsite="https://raw.githubusercontent.com/Asuswrt-Merlin/asuswrt-merlin.ng-3006.gnuton/master/updates"
+	fwsiteSQ=$fwsite
+elif [ "$(echo $2 | cut -d "_" -f 3)" = "" ]; then
 	echo "Asus FW" >> /tmp/webs_note.log
 	new_firm=`echo $2 | sed s/'\.'/_/4 | sed s/'\.'//g;`
 	releasenote_file=$1_"$new_firm"_"$LANG"_note.zip

@@ -653,7 +653,7 @@ var faq_data = {
 		"link": "aidisk.asp",
 		"menu": "<#Menu_usb_application#>",
 		"mode": ["RT", "AP", "MB", "RE"],
-		"support": (() => isSupport("usbX"))(),
+		"support": (() => !noaidisk_support && isSupport("usbX"))(),
 	},
 	"mediaServer": {
 		"index": "mediaServer",

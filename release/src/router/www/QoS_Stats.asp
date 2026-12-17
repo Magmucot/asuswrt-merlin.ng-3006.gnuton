@@ -159,10 +159,18 @@ function comma(n){
 	return n;
 }
 
+function localizeStats(root) {
+	if (ui_lang != "RU") return;
+	var labels = root.querySelectorAll("[data-ru]");
+	for (var i = 0; i < labels.length; i++)
+		labels[i].textContent = labels[i].getAttribute("data-ru");
+}
+
 function initial(){
 	var i, index;
 
 	show_menu();
+	localizeStats(document);
 
 	if (qos_type != 0 && qos_type != 1 && qos_type != 3) {	// No QoS classification
 		// Hide charts
@@ -172,8 +180,7 @@ function initial(){
 
 		// Do we get tracked connections?
 		if (!check_bwdpi_engine_status()) {
-			if (qos_type !== 9 || typeof based_modelid === "undefined" || based_modelid !== "RT-BE58U")
-				document.getElementById('no_stats_notice').style.display = "";
+			document.getElementById('no_stats_notice').style.display = "";
 			document.getElementById('frequency_tr').style.display = "none";
 			return;
 		}
@@ -263,12 +270,12 @@ function draw_conntrack_table(){
 	genClientList();
 
 	code = '<table cellpadding="4" class="FormTable_table"><thead><tr><td colspan="6">Tracked connections (total: ' + tracklen + ')</td></tr></thead>' +
-		'<tr><th width="5%" id="track_header_0" style="cursor: pointer;" onclick="setsort(0); draw_conntrack_table()">Proto</th>' +
-		'<th width="28%" id="track_header_1" style="cursor: pointer;" onclick="setsort(1); draw_conntrack_table()">Source IP</th>' +
-		'<th width="6%" id="track_header_2" style="cursor: pointer;" onclick="setsort(2); draw_conntrack_table()">Port</th>' +
-		'<th width="28%" id="track_header_3" style="cursor: pointer;" onclick="setsort(3); draw_conntrack_table()">Destination IP</th>' +
-		'<th width="6%" id="track_header_4" style="cursor: pointer;" onclick="setsort(4); draw_conntrack_table()">Port</th>' +
-		'<th width="27%" id="track_header_5" style="cursor: pointer;" onclick="setsort(5); draw_conntrack_table()">Application</th></tr>';
+		'<tr><th width="5%" id="track_header_0" style="cursor: pointer;" onclick="setsort(0); draw_conntrack_table()" data-ru="Протокол">Proto</th>' +
+		'<th width="28%" id="track_header_1" style="cursor: pointer;" onclick="setsort(1); draw_conntrack_table()" data-ru="IP отправителя">Source IP</th>' +
+		'<th width="6%" id="track_header_2" style="cursor: pointer;" onclick="setsort(2); draw_conntrack_table()" data-ru="Порт">Port</th>' +
+		'<th width="28%" id="track_header_3" style="cursor: pointer;" onclick="setsort(3); draw_conntrack_table()" data-ru="IP получателя">Destination IP</th>' +
+		'<th width="6%" id="track_header_4" style="cursor: pointer;" onclick="setsort(4); draw_conntrack_table()" data-ru="Порт">Port</th>' +
+		'<th width="27%" id="track_header_5" style="cursor: pointer;" onclick="setsort(5); draw_conntrack_table()" data-ru="Приложение">Application</th></tr>';
 
 	if (tracklen > maxrendered) {
 		document.getElementById('refreshrate').value = "0";
@@ -390,6 +397,7 @@ function draw_conntrack_table(){
 	code += "</tbody></table>";
 
 	document.getElementById('tracked_connections').innerHTML = code;
+	localizeStats(document.getElementById('tracked_connections'));
 	document.getElementById('track_header_' + sortfield).style.boxShadow = "rgb(255, 204, 0) 0px " + (sortdir == 1 ? "1" : "-1") + "px 0px 0px inset";
 }
 
@@ -612,49 +620,49 @@ function draw_chart(data_array, ctx, pie) {
                 <tr bgcolor="#4D595D">
                 <td valign="top">
 	                <div>&nbsp;</div>
-		        <div class="formfonttitle">Traffic classification</div>
+		        <div class="formfonttitle" data-ru="Классификация трафика">Traffic classification</div>
 			<div style="margin:10px 0 10px 5px;" class="splitLine"></div>
 
 			<table width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable">
 				<tr id="frequency_tr">
-					<th>Automatically refresh data every</th>
+					<th data-ru="Интервал обновления">Automatically refresh data every</th>
 					<td>
 						<select name="refreshrate" class="input_option" onchange="refreshRate = this.value; get_data();" id="refreshrate">
-							<option value="0">No refresh</option>
-							<option value="3" selected>3 seconds</option>
-							<option value="5">5 seconds</option>
-							<option value="10">10 seconds</option>
+							<option value="0" data-ru="Не обновлять">No refresh</option>
+							<option value="3" selected data-ru="3 с">3 seconds</option>
+							<option value="5" data-ru="5 с">5 seconds</option>
+							<option value="10" data-ru="10 с">10 seconds</option>
 						</select>
-						<span id="toomanyconns" class="hint-color" style="display:none;">Disabled - too many tracked connections.</span>
+						<span id="toomanyconns" class="hint-color" style="display:none;" data-ru="Отключено из-за большого числа подключений.">Disabled - too many tracked connections.</span>
 					</td>
 				</tr>
 			</table>
 			<br>
 
-			<div id="no_stats_notice" class="hint-color" style="display:none;font-size:125%;">Note: Statistics require Traditional QoS mode or the TrendMicro bwdpi engine to be enabled.</div>
+			<div id="no_stats_notice" class="hint-color" style="display:none;font-size:125%;" data-ru="Для статистики включите традиционный QoS или анализ трафика Trend Micro (DPI).">Note: Statistics require Traditional QoS mode or the TrendMicro bwdpi engine to be enabled.</div>
 			<table id="qos_table" style="padding-bottom:20px;">
 				<tr id="dl_tr">
-					<td class="hint-color" style="padding-right:50px;font-size:125%;"><div>Download</div><canvas id="pie_chart_dl" width="200" height="200"></canvas></td>
+					<td class="hint-color" style="padding-right:50px;font-size:125%;"><div data-ru="Входящий трафик">Download</div><canvas id="pie_chart_dl" width="200" height="200"></canvas></td>
 					<td><span id="legend_dl"></span></td>
 				</tr>
 				<tr style="height:50px;"><td colspan="2">&nbsp;</td></tr>
                                 <tr id="ul_tr">
-                                        <td class="hint-color" style="padding-right:50px;font-size:125%;"><div>Upload</div><canvas id="pie_chart_ul" width="200" height="200"></canvas></td>
+                                        <td class="hint-color" style="padding-right:50px;font-size:125%;"><div data-ru="Исходящий трафик">Upload</div><canvas id="pie_chart_ul" width="200" height="200"></canvas></td>
                                         <td><span id="legend_ul"></span></td>
                                 </tr>
 			</table>
-			<table cellpadding="4" class="FormTable_table" id="tracked_filters" style="display:none;"><thead><tr><td colspan="6">Filter connections</td></tr></thead>
+			<table cellpadding="4" class="FormTable_table" id="tracked_filters" style="display:none;"><thead><tr><td colspan="6" data-ru="Фильтр подключений">Filter connections</td></tr></thead>
 				<tr>
-					<th width="5%">Proto</th>
-					<th width="28%">Source IP</th>
-					<th width="6%">Port</th>
-					<th width="28%">Destination IP</th>
-					<th width="6%">Port</th>
-					<th width="27%">Application</th>
+					<th width="5%" data-ru="Протокол">Proto</th>
+					<th width="28%" data-ru="IP отправителя">Source IP</th>
+					<th width="6%" data-ru="Порт">Port</th>
+					<th width="28%" data-ru="IP получателя">Destination IP</th>
+					<th width="6%" data-ru="Порт">Port</th>
+					<th width="27%" data-ru="Приложение">Application</th>
 				</tr>
 				<tr>
 					<td><select class="input_option" onchange="set_filter(0, this);">
-						<option value="">any</option>
+						<option value="" data-ru="любой">any</option>
 						<option value="tcp">tcp</option>
 						<option value="udp">udp</option>
 					</select></td>
@@ -666,14 +674,6 @@ function draw_chart(data_array, ctx, pie) {
 				</tr>
 			</table>
 			<div id="tracked_connections"></div>
-			<div id="cake_diag_block" style="display:none; margin-top:16px;">
-				<table width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable">
-					<thead><tr><td colspan="2" id="cake_diag_title">CAKE / SQM Queue Diagnostics</td></tr></thead>
-					<tr><th id="cake_diag_status_th">Status</th><td id="cake_diag_status">-</td></tr>
-					<tr><th id="cake_diag_egress_th">Egress (Upload)</th><td id="cake_diag_egress">-</td></tr>
-					<tr><th id="cake_diag_ingress_th">Ingress (Download)</th><td id="cake_diag_ingress">-</td></tr>
-				</table>
-			</div>
 			<br>
 			<div class="apply_gen" style="padding-top: 25px;"><input type="button" onClick="location.href=location.href" value="<#CTL_refresh#>" class="button_gen"></div>
 		</td>
@@ -690,77 +690,5 @@ function draw_chart(data_array, ctx, pie) {
 </table>
 </form>
 <div id="footer"></div>
-<script>
-(function(){
-	if (typeof based_modelid === "undefined" || based_modelid !== "RT-BE58U" || qos_type !== 9) return;
-	var isRu = ('<% nvram_get("preferred_lang"); %>' === 'RU');
-	var block = document.getElementById("cake_diag_block");
-	if (!block) return;
-	block.style.display = "";
-	if (isRu) {
-		document.getElementById("cake_diag_title").textContent = "Диагностика очередей CAKE / SQM";
-		document.getElementById("cake_diag_status_th").textContent = "Состояние";
-		document.getElementById("cake_diag_egress_th").textContent = "Исходящий (Upload)";
-		document.getElementById("cake_diag_ingress_th").textContent = "Входящий (Download)";
-	}
-	var cakeTimer = null, cakeInFlight = false, cakeGone = false, cakeDelay = 5000;
-	function fmtQueues(queues, iface) {
-		if (!Array.isArray(queues) || !queues.length)
-			return isRu ? "Нет активного qdisc" : "No active qdisc";
-		return queues.map(function(q) {
-			var dev = q.dev || q.ifname || iface;
-			var parts = [(q.kind || q.qdisc || "?") + (dev ? " (" + dev + ")" : "")];
-			function field(en, ru, value, fallback) {
-				if (value === undefined) value = fallback;
-				if (value !== undefined) parts.push((isRu ? ru : en) + ": " + value);
-			}
-			field("Bytes", "Байты", q.bytes, q.sent_bytes);
-			field("Pkts", "Пакеты", q.packets, q.sent_packets);
-			field("Dropped", "Потери", q.dropped, q.drops);
-			field("Overlimits", "Превышения", q.overlimits);
-			field("Backlog", "В очереди", q.backlog, q.backlog_bytes);
-			field("ECN", "ECN", q.ecn_marks);
-			return parts.join(" | ");
-		}).join(" ; ");
-	}
-	function accel(flag) {
-		if (flag != "1" && flag != "0") return "?";
-		return isRu ? (flag == "1" ? "выкл." : "вкл.") : (flag == "1" ? "off" : "on");
-	}
-	function pollCake() {
-		clearTimeout(cakeTimer);
-		if (document.hidden || cakeGone || cakeInFlight) return;
-		cakeInFlight = true;
-		var ok = false;
-		$.ajax({
-			url: "/magmucot_api.cgi?action=stats_qos",
-			dataType: "json",
-			timeout: 4000,
-			success: function(d) {
-				if (cakeGone || !d || d.ok === false) return;
-				ok = true;
-				document.getElementById("cake_diag_status").textContent =
-					(d.cake_status || (isRu ? "нет данных" : "unknown")) +
-					" | FC=" + accel(d.fc_disable) + " | Archer=" + accel(d.runner_disable);
-				document.getElementById("cake_diag_egress").textContent = fmtQueues(d.wan_qdiscs, d.wan_if);
-				document.getElementById("cake_diag_ingress").textContent = fmtQueues(d.ifb_qdiscs, d.ifb_if);
-			},
-			complete: function() {
-				cakeInFlight = false;
-				cakeDelay = ok ? 5000 : Math.min(60000, cakeDelay * 2);
-				if (!document.hidden && !cakeGone) cakeTimer = setTimeout(pollCake, cakeDelay);
-			}
-		});
-	}
-	document.addEventListener("visibilitychange", pollCake);
-	window.addEventListener("pagehide", function() { cakeGone = true; clearTimeout(cakeTimer); });
-	window.addEventListener("pageshow", function(event) {
-		if (!event.persisted) return;
-		cakeGone = false;
-		pollCake();
-	});
-	pollCake();
-})();
-</script>
 </body>
 </html>

@@ -196,8 +196,7 @@ if(cfg_sync_support){
 	var cfg_check = '<% nvram_get("cfg_check"); %>';
 	var cfg_upgrade = '<% nvram_get("cfg_upgrade"); %>';
 }
-download_url_redir = "https://fwupdate.asuswrt-merlin.net/" + based_modelid;
-download_url = "https://www.asuswrt-merlin.net/download";
+var download_url = "https://github.com/Asuswrt-Merlin/asuswrt-merlin.ng-3006.gnuton/releases";
 
 /* Disable these for Asuswrt-Merlin */
 afwupg_support=false;
@@ -450,7 +449,7 @@ function initial(){
 		html += "<th><#AiMesh_Check_Update#></th>";
 		html += "<td>";
 		html += '<div>';
-		html += '<input type="button" id="update" name="update" class="button_gen" onclick="show_offline_msg(true);" value="<#liveupdate#>" />';
+		html += '<input type="button" id="update" disabled name="update" class="button_gen" onclick="show_offline_msg(true);" value="<#liveupdate#>" />';
 		html += '<input type="button" id="amas_update" class="button_gen" style="margin:-33px 0px 0px 200px;display:none;" onclick="cfgsync_firmware_upgrade();" value="<#CTL_upgrade#>"/>';
 		html += '</div>';
 		html += '<div id="check_beta_div"><input type="checkbox" name="check_beta" id="amas_beta" onclick="change_beta_path()" value="" <% nvram_match("webs_update_beta", "1", "checked"); %>/><#FW_beta_check#></div>';		// Untranslated 
@@ -613,6 +612,11 @@ function initial(){
 		interval_update_AiMesh_fw_status = setInterval(update_AiMesh_fw, 5000);
 
 	}
+
+	// AiMesh replaces the update row during initialization.
+	syncFirmwareCheck();
+	if (ui_lang == "RU")
+		document.getElementById("fw_check_label").textContent = "Проверять обновления прошивки";
 
 	//display signature info
 	var sigver_display_bwdpi_flag = false;
@@ -802,22 +806,26 @@ function replace_isp_name(_str){
 var dead = 0;
 var note_display=0;	//formal path
 function detect_firmware(flag){
+	if (!firmwareCheckEnabled()) return;
+	var checkError = ui_lang == "RU" ? "Не удалось проверить обновления. Список прошивок недоступен или для этой модели ещё нет выпуска 3006." :
+		"Could not retrieve update information. Check connectivity and firmware feed availability for your model.";
 	$.ajax({
 		url: '/detect_firmware.asp',
 		dataType: 'script',
 		error: function(xhr){
+			if (!firmwareCheckEnabled()) return;
 			dead++;
 			if(dead < 30)
 				setTimeout("detect_firmware();", 1000);
 			else{
   				document.getElementById('update_scan').style.display="none";
-  				document.getElementById('update_states').innerHTML="<#info_failed#>&nbsp;<#FW_n4#>";
-//				document.getElementById("faq_link2").href=faq_href2;
+				document.getElementById('update_states').textContent = checkError;
 				document.getElementById('update').disabled = false;
 			}
 		},
 
 		success: function(){
+			if (!firmwareCheckEnabled()) return;
 			if(cfg_sync_support){
 				if(cfg_check == "" || cfg_check == "0" || cfg_check == "1" || cfg_check == "5"){
 					setTimeout("detect_firmware();", 1000);
@@ -825,8 +833,7 @@ function detect_firmware(flag){
 				else{	// got fw info
 					if(cfg_check == "2" || cfg_check == "3"){
 						document.getElementById('update_scan').style.display="none";
-						document.getElementById('update_states').innerHTML="<#info_failed#>&nbsp;<#FW_n4#>";
-//						document.getElementById("faq_link2").href=faq_href2;
+						document.getElementById('update_states').textContent = checkError;
 						document.getElementById('update').disabled = false;
 					}
 					else if(cfg_check == "7" || cfg_check == "9"){
@@ -850,8 +857,7 @@ function detect_firmware(flag){
 				else{	// got fw info
 					if(webs_state_error == "1"){	//1:wget fail
 						document.getElementById('update_scan').style.display="none";
-						document.getElementById('update_states').innerHTML="<#info_failed#>&nbsp;<#FW_n4#>";
-//						document.getElementById("faq_link2").href=faq_href2;
+						document.getElementById('update_states').textContent = checkError;
 						document.getElementById('update').disabled = false;
 					}
 					else if(webs_state_error == "3"){	//3: FW check/RSA check fail
@@ -889,18 +895,7 @@ function do_show_confirm(flag){
          					left_button_callback: function(){confirm_cancel();},
          					left_button_args: {},
          					right_button: "Visit download site",
-							right_button_callback: function(){
-										if(cfg_sync_support){
-//											cfgsync_firmware_upgrade();
-											window.open(download_url_redir);
-										}
-										else{
-											window.open(download_url_redir);
-//											document.start_update.action_mode.value="apply";
-//											document.start_update.action_script.value="stop_upgrade;start_webs_upgrade";
-//											document.start_update.submit();
-										}
-									},
+							right_button_callback: function(){ window.open(download_url); },
          					right_button_args: {},
          					iframe: "get_release_note0.asp",
          					margin: "100px 0px 0px 25px",
@@ -917,6 +912,7 @@ function do_show_confirm(flag){
 }
 
 function cfgsync_firmware_check(){
+	if (!firmwareCheckEnabled()) return;
 	$.ajax({
 			url: '/apply.cgi?action_mode=firmware_check',
 			dataType: 'script',
@@ -945,9 +941,10 @@ function cfgsync_firmware_upgrade(){
 }
 
 function detect_update(){
+	if (!firmwareCheckEnabled()) return;
 
 	document.getElementById('update_states').style.display="";
-	document.getElementById('update_states').innerHTML="Checking for available updates...";
+	document.getElementById('update_states').textContent = ui_lang == "RU" ? "Поиск обновлений…" : "Checking for available updates...";
 	document.getElementById('update_scan').style.display="";
 	document.getElementById('update').disabled = true;
 	if(cfg_sync_support){
@@ -1465,6 +1462,7 @@ function transferTimeFormat(time){
 }
 
 function show_offline_msg(_checkFlag) {
+	if (_checkFlag && !firmwareCheckEnabled()) return;
 	if(!amesh_offline_flag && _checkFlag) {
 		$("#amas_update").css("display", "none");
 		$(".checkNewFW").css("display", "none");
@@ -1668,10 +1666,7 @@ function show_fw_release_note(event) {
 	document.amas_release_note.model.value = event.data.model_name;
 	if (event.data.isMerlin) {
 		document.amas_release_note.version.value = event.data.newfwver.replace(/^(\d+)\.(\d+)\.(\d+).(\d+)\./, "$1$2$3$4.");
-		if (event.data.product_id)
-			siteurl = "https://fwupdate.asuswrt-merlin.net/" + event.data.product_id;
-		else
-			siteurl = download_url;
+		siteurl = download_url;
 	} else {
 		document.amas_release_note.version.value = event.data.newfwver;
 		siteurl = "";
@@ -2085,7 +2080,22 @@ function check_AiMesh_fw_version(_fw) {
 	return manual_status;
 }
 
+function firmwareCheckEnabled() {
+	return !document.querySelector('input[name="firmware_check_enable"][value="0"]:checked');
+}
+
+function syncFirmwareCheck() {
+	var enabled = firmwareCheckEnabled();
+	document.getElementById("update").disabled = !enabled;
+	document.getElementById("check_states").style.display = enabled ? "" : "none";
+	if (!enabled) {
+		document.getElementById("update_states").textContent = "";
+		document.getElementById("update_scan").style.display = "none";
+	}
+}
+
 function toggle_fw_check(state) {
+	syncFirmwareCheck();
 	httpApi.nvramSet({
 			"firmware_check_enable" : state,
 			"action_mode": "apply"});
@@ -2131,6 +2141,9 @@ function get_mobile_fw_upgrade_status(){
 }
 
 </script>
+<style type="text/css">
+#update:disabled { opacity: .5; cursor: default; }
+</style>
 </head>
 <body onload="initial();" class="bg">
 
@@ -2365,7 +2378,7 @@ function get_mobile_fw_upgrade_status(){
 				</td>
 			</tr>
 			<tr id="fwcheck_tr">
-				<th><a class="hintstyle" href="javascript:void(0);" onClick="openHint(50,15);">Scheduled check for new firmware availability</a></th>
+				<th><a id="fw_check_label" class="hintstyle" href="javascript:void(0);" onClick="openHint(50,15);">Check for firmware updates</a></th>
 				<td>
 					<input type="radio" onclick="toggle_fw_check(1);" name="firmware_check_enable" class="input" value="1" <% nvram_match("firmware_check_enable", "1", "checked"); %>><#checkbox_Yes#>
 					<input type="radio" onclick="toggle_fw_check(0);" name="firmware_check_enable" class="input" value="0" <% nvram_match("firmware_check_enable", "0", "checked"); %>><#checkbox_No#>
@@ -2375,7 +2388,7 @@ function get_mobile_fw_upgrade_status(){
 				<th><#FW_item2#></th>
 				<td>
 					<div id="update_div" style="margin-top:1px;display:none;">
-						<input type="button" id="update" name="update" class="button_gen" onclick="detect_update();" value="<#liveupdate#>" />
+						<input type="button" id="update" disabled name="update" class="button_gen" onclick="detect_update();" value="<#liveupdate#>" />
 					</div>
 					<div id="FWString" style="height:30px;margin-left:135px;margin-top:-27px;"></div>
 					<div id="check_beta_div"><input type="checkbox" name="check_beta" id="path_beta" onclick="change_beta_path()" value="" <% nvram_match("webs_update_beta", "1", "checked"); %>/><#FW_beta_check#></div>

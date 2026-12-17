@@ -729,7 +729,7 @@ var media_support = isSupport("media");
 var noiTunes_support = isSupport("noitunes");
 var nomedia_support = isSupport("nomedia");
 var noftp_support = isSupport("noftp");
-var noaidisk_support = isSupport("noaidisk");
+var noaidisk_support = based_modelid == "RT-BE58U" || isSupport("noaidisk");
 var cloudsync_support = isSupport("cloudsync");
 var nocloudsync_support = isSupport("nocloudsync");
 var aicloudipk_support = isSupport("aicloudipk");
@@ -1755,9 +1755,11 @@ function show_menu(){
 		}
 	}
 
-	// Do not render a pre-upgrade menu without the RT-BE58U service tabs.
-	var menuCacheTag = based_modelid == "RT-BE58U" ? ".rt-be58u-services-v3." +
-		(re_mode == "1" ? "node" : "local") + "." + sw_mode + (usb_support ? ".usb" : ".no-usb") : "";
+	// Traffic capabilities affect both the first menu entry and the excluded tabs.
+	var menuCacheTag = based_modelid == "RT-BE58U" ? ".rt-be58u-services-v4." +
+		(re_mode == "1" ? "node" : "local") + "." + sw_mode + (usb_support ? ".usb" : ".no-usb") +
+		(isSupport("traffic_analyzer") ? ".ta" : "") + (isSupport("dns_dpi") ? ".dns" : "") +
+		(isSupport("ark_qoe") ? ".qoe" : "") + (isSupport("traffic_limiter") ? ".limiter" : "") : "";
 	var menuListKey = "menuList." + ui_lang + menuCacheTag;
 	var menuExcludeKey = "menuExclude" + menuCacheTag;
 	try{
@@ -1886,6 +1888,45 @@ var goToPage = function(menu, tab, obj){
 	cookie.set("clickedItem_tab", tab);
 	Session.set("lastPage", target);
 	location.href = target;
+}
+
+// Keep scrolling local to the tab row, including when opening a deep link.
+function setupTabStrip(menu, active) {
+	var strip = menu.firstElementChild;
+	strip.className = "tabStrip";
+	if (strip.scrollWidth <= strip.clientWidth) return;
+
+	menu.classList.add("tabOverflow");
+	function arrow(direction, label) {
+		var button = document.createElement("button");
+		button.type = "button";
+		button.className = "tabArrow";
+		button.textContent = direction < 0 ? "‹" : "›";
+		button.setAttribute("aria-label", label);
+		button.onclick = function() {
+			strip.scrollLeft += direction * Math.floor(strip.clientWidth * 0.75);
+		};
+		return button;
+	}
+	var prev = arrow(-1, ui_lang == "RU" ? "Прокрутить влево" : "Scroll left");
+	var next = arrow(1, ui_lang == "RU" ? "Прокрутить вправо" : "Scroll right");
+	menu.insertBefore(prev, strip);
+	menu.appendChild(next);
+	strip.onscroll = function() {
+		prev.disabled = strip.scrollLeft <= 0;
+		next.disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 1;
+	};
+	strip.onwheel = function(event) {
+		if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return;
+		var before = strip.scrollLeft;
+		strip.scrollLeft += event.deltaY * (event.deltaMode ? 32 : 1);
+		if (strip.scrollLeft != before) event.preventDefault();
+	};
+	if (active) {
+		var edge = active.getBoundingClientRect().right - strip.getBoundingClientRect().right;
+		if (edge > 0) strip.scrollLeft = Math.ceil(edge) + 2;
+	}
+	strip.onscroll();
 }
 
 var orig_NM_table_height;
@@ -2083,9 +2124,12 @@ function showMenuTree(menuList, menuExclude){
 	}
 
 	document.getElementById("mainMenu").innerHTML = getCode("menus");
-	document.getElementById("tabMenu").innerHTML = getCode("tabs");
+	var tabMenu = document.getElementById("tabMenu");
+	if(tabMenu.classList)
+		tabMenu.classList.remove("tabOverflow");
+	tabMenu.innerHTML = getCode("tabs");
 
-	if(document.getElementById("tabMenu").innerHTML) {
+	if(tabMenu.innerHTML) {
 		var getStyle = function(el, prop) {
 			if(typeof getComputedStyle != 'undefined')
 				return window.getComputedStyle(el, null).getPropertyValue(prop);
@@ -2127,6 +2171,9 @@ function showMenuTree(menuList, menuExclude){
 				tabClickedObj[i].firstChild.style.height = "" + tabMaxH + "px";
 			}
 		}
+
+		if (based_modelid == "RT-BE58U" && re_mode != "1" && tabMenu.firstElementChild)
+			setupTabStrip(tabMenu, tabClickedObj[0]);
 	}
 
 	var getTableHeight = function(){
@@ -2455,6 +2502,9 @@ function browser_compatibility(){
 	try{
 		// if jQuery is available
 		var $container = $("#tabMenu").parent();
+		// Moving a cached menu into the wrapper resets its horizontal scroll.
+		var strip = document.querySelector("#tabMenu .tabStrip");
+		var scrollLeft = strip ? strip.scrollLeft : 0;
 		if(top_banner_hint > 0){
 			var parent_marginTop = 8 + ((top_banner_hint - 1) * 20);
 			$('<div>')
@@ -2477,6 +2527,7 @@ function browser_compatibility(){
 				.append($container.children())
 				.appendTo($container)
 		}	
+		if (strip) strip.scrollLeft = scrollLeft;
 	}
 	catch(e){
 		var container = document.getElementById('tabMenu').parentNode;
