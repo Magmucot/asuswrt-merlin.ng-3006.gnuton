@@ -1,10 +1,10 @@
-/* RT-BE58U only. The package manager observes processes, not VPN sessions. */
+﻿/* RT-BE58U only. The package manager observes processes, not VPN sessions. */
 var MagmucotVpn = (function () {
 	'use strict';
 
 	function open(id) {
-		var names = {tailscale: 'Tailscale', netbird: 'NetBird', amneziawg: 'AmneziaWG'};
-		var peer = id === 'tailscale' ? 'netbird' : id === 'netbird' ? 'tailscale' : '';
+		var names = {zerotier: 'ZeroTier', netbird: 'NetBird', amneziawg: 'AmneziaWG'};
+		var peer = id === 'zerotier' ? 'netbird' : id === 'netbird' ? 'zerotier' : '';
 		var ru = document.getElementById('preferred_lang').value === 'RU';
 		var timer = null, pending = false, away = false, revision = 0, backoff = 0;
 		var job = null, allowed = {}, autostart = false;

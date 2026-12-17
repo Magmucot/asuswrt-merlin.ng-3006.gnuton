@@ -1,4 +1,4 @@
-/* Shared transport and lifecycle for the two optional USB sync packages.
+﻿/* Shared transport and lifecycle for the two optional USB sync packages.
  * API responses differ: sync_status and Syncthing writes have no "ok" flag. */
 function createSyncPage(service, ru) {
 	'use strict';

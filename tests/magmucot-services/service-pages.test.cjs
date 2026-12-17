@@ -8,7 +8,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
 const router = path.resolve(__dirname, '../../release/src/router');
-const read = file => fs.readFileSync(path.join(router, 'www', file), 'utf8');
+const readRaw = file => fs.readFileSync(path.join(router, 'www', file));
+const read = file => readRaw(file).toString('utf8').replace(/^\uFEFF/, '');
 const { packages } = JSON.parse(read('../rom/magmucot/catalog.json'));
 const pages = {
   adguardhome: ['Tools_AdGuardHome.asp', 'adguard_status'],
@@ -17,7 +18,7 @@ const pages = {
   vnstat: ['Tools_TrafficStats.asp', 'stats_traffic', '#vnstat'],
   syncthing: ['Tools_Syncthing.asp', 'sync_status'],
   rclone: ['Tools_Rclone.asp', 'sync_status'],
-  tailscale: ['Tools_Tailscale.asp', 'status'],
+  zerotier: ['Tools_ZeroTier.asp', 'status'],
   netbird: ['Tools_NetBird.asp', 'status'],
   'usb-webdav': ['Tools_USBWebDAV.asp', 'webdav_status'],
   'threat-guard': ['Tools_ThreatGuard.asp', 'threat_status'],
@@ -25,7 +26,13 @@ const pages = {
 };
 const center = 'Tools_ServiceCenter.asp';
 const routes = [center, ...Object.values(pages).map(([file]) => file)];
-const vpnIds = ['amneziawg', 'tailscale', 'netbird'];
+const vpnIds = ['amneziawg', 'zerotier', 'netbird'];
+const magmucotWebuiFiles = [
+  center,
+  ...Object.values(pages).map(([file]) => file),
+  'js/magmucot-vpn.js',
+  'js/magmucot-sync.js',
+];
 const syncIds = ['syncthing', 'rclone'];
 const noop = () => {};
 
@@ -126,6 +133,15 @@ function status(ready) {
       state: !ready && p.requires_usb ? 'missing_usb' : installed ? 'stopped' : 'not_installed' };
   }) };
 }
+
+test('non-ASCII Magmucot ASP and JS files carry UTF-8 BOM for LnxRmvTabs', () => {
+  for (const file of magmucotWebuiFiles) {
+    const raw = readRaw(file);
+    if (raw.some(byte => byte >= 0x80)) {
+      assert.deepEqual([...raw.subarray(0, 3)], [0xef, 0xbb, 0xbf], file + ' missing UTF-8 BOM');
+    }
+  }
+});
 
 test('catalog has precisely one distinct, existing ASP for every service', () => {
   assert.deepEqual(packages.map(p => p.id).sort(), Object.keys(pages).sort());

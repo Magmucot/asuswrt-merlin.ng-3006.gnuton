@@ -1058,6 +1058,15 @@ width:122px;
 	display: flex;
 	align-items: center;
 }
+#tabMenu {
+	overflow-x: auto;
+	overflow-y: hidden;
+	scrollbar-width: thin;
+}
+#tabMenu > div,
+#tabMenu > div > table {
+	min-width: max-content;
+}
 .submenuBlock{
 	margin-bottom: -10px;
 	max-width: 760px;

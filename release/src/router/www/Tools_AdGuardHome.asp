@@ -1,4 +1,4 @@
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+﻿<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head>
 <meta http-equiv="X-UA-Compatible" content="IE=Edge"/>
@@ -13,6 +13,8 @@
 <link rel="stylesheet" type="text/css" href="form_style.css">
 <style type="text/css">
 .mag-page {
+	--mag-radius: var(--wm-radius-sm, 2px);
+	--mag-radius-lg: var(--wm-radius, 4px);
 	--mag-ok: var(--wm-ok, #5CD685);
 	--mag-ok-bg: rgba(92, 214, 133, 0.16);
 	--mag-warn: var(--wm-warning, #FFCC00);
@@ -49,7 +51,7 @@ html[data-webui-variant="light"] .mag-page {
 }
 .mag-banner {
 	display: none;
-	border-radius: 8px;
+	border-radius: var(--mag-radius-lg);
 	padding: 10px 12px;
 	margin-bottom: 12px;
 	border: 1px solid var(--wm-border, #6b8fa3);
@@ -62,7 +64,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-panel {
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 10px;
+	border-radius: var(--mag-radius-lg);
 	padding: 12px;
 	margin-bottom: 14px;
 }
@@ -81,7 +83,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-badge {
 	display: inline-block;
 	padding: 3px 10px;
-	border-radius: 999px;
+	border-radius: var(--mag-radius-lg);
 	font-size: 12px;
 	font-weight: 700;
 	border: 1px solid transparent;
@@ -109,7 +111,7 @@ html[data-webui-variant="light"] .mag-page {
 	border: 1px solid var(--wm-border, #6b8fa3);
 	background: var(--wm-surface, #4D595D);
 	color: var(--wm-text, #FFFFFF);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 6px 12px;
 	font-size: 12.5px;
 	font-weight: 600;
@@ -125,7 +127,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-btn-link {
 	display: inline-block;
 	padding: 5px 10px;
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	font-size: 12px;
 	font-weight: 600;
 	border: 1px solid var(--mag-info);
@@ -142,7 +144,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-kpi {
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 10px;
+	border-radius: var(--mag-radius-lg);
 	padding: 10px 12px;
 }
 .mag-kpi-label {
@@ -160,7 +162,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-details {
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 10px;
+	border-radius: var(--mag-radius-lg);
 	margin-bottom: 14px;
 }
 .mag-details summary {
@@ -198,7 +200,7 @@ html[data-webui-variant="light"] .mag-page {
 	background: var(--wm-surface, #4D595D);
 	color: var(--wm-text, #FFFFFF);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 7px 9px;
 	font-size: 12.5px;
 	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

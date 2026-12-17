@@ -1081,7 +1081,7 @@ function show_aiboard_info() {
 				<table id="magmucot_sysinfo_tbl" width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable" style="display:none; margin-top:8px;">
 					<thead>
 						<tr>
-							<td colspan="2" id="mag_si_title">Extended Status (Magmucot)</td>
+							<td colspan="2" id="mag_si_title">Extended Status</td>
 						</tr>
 					</thead>
 					<tr><th id="mag_si_usb_th">USB Storage</th><td id="mag_si_usb">-</td></tr>
@@ -1113,7 +1113,7 @@ function show_aiboard_info() {
 	tbl.style.display = "";
 	var isRu = ('<% nvram_get("preferred_lang"); %>' === 'RU');
 	if (isRu) {
-		document.getElementById("mag_si_title").textContent = "Расширенное состояние (Magmucot)";
+		document.getElementById("mag_si_title").textContent = "Расширенное состояние";
 		document.getElementById("mag_si_usb_th").textContent = "USB-накопители";
 		document.getElementById("mag_si_dns_th").textContent = "DNS-сервисы";
 		document.getElementById("mag_si_vpn_th").textContent = "VPN-интерфейсы";

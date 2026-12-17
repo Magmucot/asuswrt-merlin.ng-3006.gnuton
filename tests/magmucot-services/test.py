@@ -819,7 +819,8 @@ def test_09_missing_usb() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 10: Missing Entware (missing_dependency for amneziawg/vnstat/tailscale)
+# Test 10: Missing Entware (missing_dependency for amneziawg/vnstat/zerotier)
+#          and ZeroTier direct start/stop fallback without init.d script
 # ---------------------------------------------------------------------------
 
 def test_10_missing_entware() -> None:
@@ -828,7 +829,7 @@ def test_10_missing_entware() -> None:
         install_mock_builtins(sb)
         st = parse_json(assert_ok(sb.svc("status-json"), "no-entware status"), "no-entware")
         assert st["system"]["entware_ready"] is False
-        for pid in ("amneziawg", "vnstat", "tailscale"):
+        for pid in ("amneziawg", "vnstat", "zerotier"):
             assert pkg_by_id(st, pid)["state"] == "missing_dependency", f"{pid} expected missing_dependency"
             assert_fail(sb.svc("install", pid), "entware", f"{pid} install without entware")
 
@@ -839,7 +840,27 @@ def test_10_missing_entware() -> None:
         assert st2["system"]["entware_ready"] is True
         assert pkg_by_id(st2, "amneziawg")["state"] == "missing_dependency"
         assert pkg_by_id(st2, "vnstat")["state"] == "not_installed"
+        assert pkg_by_id(st2, "zerotier")["state"] == "not_installed"
         assert_fail(sb.svc("install", "amneziawg"), "jffs", "amneziawg without jffs2_scripts")
+
+        # ZeroTier installs via opkg and starts/stops via zerotier_direct when no init script exists.
+        write_exec(sb.mock_bin / "modprobe", "#!/bin/sh\nexit 0\n")
+        zt_bin = sb.opt / "bin" / "zerotier-one"
+        zt_bin.parent.mkdir(parents=True, exist_ok=True)
+        zt_bin.write_bytes(make_shell_binary("zerotier-one"))
+        zt_bin.chmod(0o755)
+        try:
+            res = parse_json(assert_ok(sb.svc("install", "zerotier"), "install zerotier"), "install zerotier")
+            assert res["ok"] is True and res["id"] == "zerotier"
+            assert_ok(sb.svc("start", "zerotier"), "start zerotier")
+            st3 = parse_json(assert_ok(sb.svc("status-json"), "running zerotier status"), "running zerotier")
+            assert pkg_by_id(st3, "zerotier")["state"] == "running"
+            assert_ok(sb.svc("stop", "zerotier"), "stop zerotier")
+            st4 = parse_json(assert_ok(sb.svc("status-json"), "stopped zerotier status"), "stopped zerotier")
+            zt4 = pkg_by_id(st4, "zerotier")
+            assert zt4["state"] in ("stopped", "update_available") and zt4["pid"] == 0
+        finally:
+            kill_pid_file(sb.run / "zerotier.pid")
 
 
 # ---------------------------------------------------------------------------
@@ -1743,23 +1764,18 @@ EOF
             srvs = parse_json(assert_ok(run_cmd(["/bin/sh", str(speedtest), "servers"], env=st_env), "speed servers"), "srvs")
             assert len(srvs) == 2 and srvs[0]["id"] == "1"
 
-            # Record 22 LAN entries -> verify MAX_HISTORY=20 cap & USB storage path.
-            for i in range(22):
-                rec = parse_json(
-                    assert_ok(run_cmd(["/bin/sh", str(speedtest), "record-lan", str(100 + i), "50.2", "3.1", "0.4"], env=st_env), f"rec {i}"),
-                    "rec",
-                )
-                assert rec["mode"] == "lan"
-            hist_path = usb_vol / "magmucot/data/speedtest-history.json"
-            assert hist_path.is_file()
-            assert len(parse_json(hist_path.read_text(), "hist")) == 20
-            assert_fail(run_cmd(["/bin/sh", str(speedtest), "record-lan", "bad", "1", "1", "1"], env=st_env), "invalid")
-
             # Validation rejections & iperf client RFC1918 guard.
             assert_fail(run_cmd(["/bin/sh", str(speedtest), "run-internet", "", "http://x;id", "10", "0"], env=st_env), "invalid custom_url")
             assert_fail(run_cmd(["/bin/sh", str(speedtest), "iperf-client", "8.8.8.8", "5201", "5"], env=st_env), "rfc1918")
-            ipc = parse_json(assert_ok(run_cmd(["/bin/sh", str(speedtest), "iperf-client", "192.168.50.10", "5201", "5"], env=st_env), "iperf-client"), "ipc")
-            assert ipc["mode"] == "iperf-client" and ipc["download_mbps"] == 600.0 and ipc["upload_mbps"] == 500.0
+            assert_fail(run_cmd(["/bin/sh", str(speedtest), "record-lan", "1", "1", "1", "1"], env=st_env), "usage:")
+
+            # Record 21 iperf-client entries -> verify MAX_HISTORY=20 cap & USB storage path.
+            for i in range(21):
+                ipc = parse_json(assert_ok(run_cmd(["/bin/sh", str(speedtest), "iperf-client", "192.168.50.10", "5201", "5"], env=st_env), f"iperf-client {i}"), "ipc")
+                assert ipc["mode"] == "iperf-client" and ipc["download_mbps"] == 600.0 and ipc["upload_mbps"] == 500.0
+            hist_path = usb_vol / "magmucot/data/speedtest-history.json"
+            assert hist_path.is_file()
+            assert len(parse_json(hist_path.read_text(), "hist")) == 20
 
             # run-internet completes with mock librespeed-cli.
             ri = parse_json(assert_ok(run_cmd(["/bin/sh", str(speedtest), "run-internet", "1", "", "5", "0"], env=st_env), "run-internet"), "ri")
@@ -2044,7 +2060,7 @@ int main(void)
         "threat_enable", "threat_disable", "threat_update",
         "threat_set_config", "threat_set_lists", "speed_run_internet",
         "speed_cancel", "speed_iperf_start", "speed_iperf_stop",
-        "speed_iperf_client", "speed_record_lan", "sync_start", "sync_stop",
+        "speed_iperf_client", "sync_start", "sync_stop",
         "sync_set_port", "sync_add_job", "sync_del_job", "sync_run_job",
         "notify_set_config", "notify_test", "webdav_enable", "webdav_disable",
         "webdav_start", "webdav_stop", "webdav_regen_cert",
@@ -2139,17 +2155,7 @@ int main(void)
     CHECK(mag_valid_ipv4("") == 0);
     CHECK(mag_valid_ipv4(NULL) == 0);
 
-    /* 7. mag_valid_decimal */
-    CHECK(mag_valid_decimal("0", 16) == 1);
-    CHECK(mag_valid_decimal("123.45", 16) == 1);
-    CHECK(mag_valid_decimal("1.2.3", 16) == 0);
-    CHECK(mag_valid_decimal("-1.2", 16) == 0);
-    CHECK(mag_valid_decimal("12a", 16) == 0);
-    CHECK(mag_valid_decimal("12345", 4) == 0);
-    CHECK(mag_valid_decimal("", 16) == 0);
-    CHECK(mag_valid_decimal(NULL, 16) == 0);
-
-    /* 8. mag_valid_cron_field */
+    /* 7. mag_valid_cron_field */
     CHECK(mag_valid_cron_field("0 3 * * *") == 1);
     CHECK(mag_valid_cron_field("*/15 1,2 1-5 * *") == 1);
     CHECK(mag_valid_cron_field("0 3 * * *;id") == 0);

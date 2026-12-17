@@ -306,7 +306,7 @@ define(function(){
 					{url: "Advanced_Instant_Guard.asp", tabName: "<#Instant_Guard_title#>"},
 					{url: "Advanced_WireguardClient_Content.asp", tabName: "__INHERIT__"},
 					{url: "Advanced_GRE_Content.asp", tabName: "GRE"},/*untranslated*/
-					{url: "Tools_Tailscale.asp", tabName: "Tailscale"},
+					{url: "Tools_ZeroTier.asp", tabName: "ZeroTier"},
 					{url: "Tools_NetBird.asp", tabName: "NetBird"},
 					{url: "Tools_AmneziaWG.asp", tabName: ui_lang == "RU" ? "AmneziaWG (пакет)" : "AmneziaWG (package)"},
 					{url: "NULL", tabName: "__INHERIT__"}
@@ -566,6 +566,8 @@ define(function(){
 					retArray.push("Tools_TrafficStats.asp");
 					retArray.push("Tools_Speedtest.asp");
 					retArray.push("Tools_ThreatGuard.asp");
+				} else {
+					retArray.push("TrafficAnalyzer_Statistic.asp");
 				}
 
 				// Check USB capability, not whether a drive is already mounted.
@@ -573,7 +575,7 @@ define(function(){
 					retArray.push("Tools_USBWebDAV.asp");
 					retArray.push("Tools_Syncthing.asp");
 					retArray.push("Tools_Rclone.asp");
-					retArray.push("Tools_Tailscale.asp");
+					retArray.push("Tools_ZeroTier.asp");
 					retArray.push("Tools_NetBird.asp");
 					retArray.push("Tools_AmneziaWG.asp");
 				}

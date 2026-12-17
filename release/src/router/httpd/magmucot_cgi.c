@@ -39,19 +39,12 @@
 #define MAG_UPLOAD_MAX    (45UL * 1024UL * 1024UL)
 #define MAG_UPLOAD_DIR    "/tmp/magmucot-upload"
 #define MAG_EXEC_TIMEOUT  15
-#define MAG_SPEED_DL_MAX  (32UL * 1024UL * 1024UL)
 
 static char mag_body[MAG_BODY_MAX + 1];
 static char mag_payload[MAG_BODY_MAX + 1];
 static char mag_query[4096];
 static int  mag_has_post_body;
 static int  mag_bad_body;
-
-static int  mag_speed_is_upload;
-static unsigned long mag_speed_ul_bytes;
-static unsigned long mag_speed_ul_ms;
-static unsigned long mag_speed_dl_size;
-static char mag_speed_mode[16];
 
 static char mag_upload_path[128];
 static char mag_upload_err[128];
@@ -64,7 +57,7 @@ static const char *const mag_allowed_pkgs[] = {
 	"vnstat",
 	"syncthing",
 	"rclone",
-	"tailscale",
+	"zerotier",
 	"netbird",
 	"usb-webdav",
 	"threat-guard",
@@ -208,26 +201,6 @@ static int mag_private_ipv4(const char *s)
 			return 0;
 	return sscanf(s, "%u.%u", &a, &b) == 2 &&
 		(a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168));
-}
-
-static int mag_valid_decimal(const char *s, size_t maxlen)
-{
-	int dot = 0;
-	size_t n = 0;
-	const unsigned char *p;
-	if (!s || !*s)
-		return 0;
-	for (p = (const unsigned char *)s; *p; p++, n++) {
-		if (n >= maxlen)
-			return 0;
-		if (*p == '.') {
-			if (dot++)
-				return 0;
-		} else if (!isdigit(*p)) {
-			return 0;
-		}
-	}
-	return 1;
 }
 
 static int mag_valid_cron_field(const char *s)
@@ -960,23 +933,6 @@ void do_magmucot_api_cgi(char *url, FILE *stream)
 		mag_exec_capture(argv, NULL, stream, MAG_EXEC_TIMEOUT);
 		return;
 	}
-	if (strcmp(action, "speed_record_lan") == 0) {
-		if (!mag_get_param("dl", arg1, sizeof(arg1), 1) || !mag_valid_decimal(arg1, 16) ||
-		    !mag_get_param("ul", arg2, sizeof(arg2), 1) || !mag_valid_decimal(arg2, 16) ||
-		    !mag_get_param("ping", arg3, sizeof(arg3), 1) || !mag_valid_decimal(arg3, 16) ||
-		    !mag_get_param("jitter", arg4, sizeof(arg4), 1) || !mag_valid_decimal(arg4, 16)) {
-			mag_json_error(stream, "invalid speed metrics"); return;
-		}
-		argv[0] = "/usr/sbin/magmucot-speedtest";
-		argv[1] = "record-lan";
-		argv[2] = arg1;
-		argv[3] = arg2;
-		argv[4] = arg3;
-		argv[5] = arg4;
-		argv[6] = NULL;
-		mag_exec_capture(argv, NULL, stream, MAG_EXEC_TIMEOUT);
-		return;
-	}
 
 	if (strcmp(action, "sync_start") == 0 || strcmp(action, "sync_stop") == 0) {
 		argv[0] = "/usr/sbin/magmucot-sync";
@@ -1123,94 +1079,6 @@ void do_magmucot_api_cgi(char *url, FILE *stream)
 	}
 
 	mag_json_error(stream, "unknown action");
-}
-
-/* ----- Built-in zero-USB LAN Speedtest endpoint ----- */
-
-void do_magmucot_speed_post(char *url, FILE *stream, int len, char *boundary)
-{
-	char q[256], sz[32];
-	const char *p;
-	unsigned long v = 0;
-
-	(void)boundary;
-	mag_speed_is_upload = 0;
-	if (len < 0 || (unsigned long)len > MAG_SPEED_DL_MAX) {
-		mag_speed_is_upload = -1;
-		return;
-	}
-	mag_speed_ul_bytes = 0;
-	mag_speed_ul_ms = 0;
-	mag_speed_dl_size = 4UL * 1024UL * 1024UL;
-	memset(mag_speed_mode, 0, sizeof(mag_speed_mode));
-
-	q[0] = '\0';
-	p = url ? strchr(url, '?') : NULL;
-	if (p && p[1])
-		strlcpy(q, p + 1, sizeof(q));
-	mag_get_param_from(q, "mode", mag_speed_mode, sizeof(mag_speed_mode));
-	if (mag_get_param_from(q, "size", sz, sizeof(sz)) &&
-	    mag_valid_digits(sz, 1024, MAG_SPEED_DL_MAX, &v))
-		mag_speed_dl_size = v;
-
-	if (len > 0) {
-		char sink[8192];
-		struct timespec t0, t1;
-		size_t got = 0;
-		unsigned long rem = (unsigned long)len;
-		mag_speed_is_upload = -1;
-		if (clock_gettime(CLOCK_MONOTONIC, &t0) < 0)
-			return;
-		while (rem > 0) {
-			size_t ask = (rem > sizeof(sink)) ? sizeof(sink) : (size_t)rem;
-			size_t n = fread(sink, 1, ask, stream);
-			if (n == 0)
-				break;
-			got += n;
-			rem -= (unsigned long)n;
-		}
-		if (rem || clock_gettime(CLOCK_MONOTONIC, &t1) < 0)
-			return;
-		mag_speed_is_upload = 1;
-		mag_speed_ul_bytes = (unsigned long)got;
-		mag_speed_ul_ms = (unsigned long)(
-			(t1.tv_sec - t0.tv_sec) * 1000L +
-			(t1.tv_nsec - t0.tv_nsec) / 1000000L);
-	}
-}
-
-void do_magmucot_speed_cgi(char *url, FILE *stream)
-{
-	(void)url;
-	if (mag_speed_is_upload < 0) {
-		mag_json_error(stream, "invalid or incomplete speed upload");
-		return;
-	}
-	if (mag_speed_is_upload || strcmp(mag_speed_mode, "upload") == 0) {
-		fprintf(stream, "{\"ok\":true,\"mode\":\"upload\",\"bytes\":%lu,\"ms\":%lu}\n",
-			mag_speed_ul_bytes, mag_speed_ul_ms);
-		return;
-	}
-	if (strcmp(mag_speed_mode, "download") == 0) {
-		unsigned char chunk[16384];
-		uint32_t state = 0x6d2b79f5U;
-		unsigned long i, rem;
-		for (i = 0; i < sizeof(chunk); i++) {
-			state ^= state << 13;
-			state ^= state >> 17;
-			state ^= state << 5;
-			chunk[i] = (unsigned char)(state & 0xffU);
-		}
-		rem = mag_speed_dl_size;
-		while (rem > 0) {
-			size_t w = (rem > sizeof(chunk)) ? sizeof(chunk) : (size_t)rem;
-			if (fwrite(chunk, 1, w, stream) != w)
-				break;
-			rem -= (unsigned long)w;
-		}
-		return;
-	}
-	fprintf(stream, "{\"ok\":true,\"mode\":\"ping\",\"ts\":%lu}\n", (unsigned long)time(NULL));
 }
 
 /* ----- Offline package / backup upload handler ----- */
@@ -1417,8 +1285,6 @@ int magmucot_body_limit(void (*input)(char *, FILE *, int, char *))
 {
 	if (input == do_magmucot_api_post)
 		return MAG_BODY_MAX;
-	if (input == do_magmucot_speed_post)
-		return MAG_SPEED_DL_MAX;
 	if (input == do_magmucot_upload_post)
 		return MAG_UPLOAD_MAX;
 	return 0;

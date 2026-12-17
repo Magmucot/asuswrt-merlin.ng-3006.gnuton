@@ -1178,7 +1178,7 @@ ifneq ($(BUILD_NAME),RT-BE58U)
 	rm -f $(INSTALLDIR)/www/Tools_AmneziaWG.asp
 	rm -f $(INSTALLDIR)/www/Tools_Syncthing.asp
 	rm -f $(INSTALLDIR)/www/Tools_Rclone.asp
-	rm -f $(INSTALLDIR)/www/Tools_Tailscale.asp
+	rm -f $(INSTALLDIR)/www/Tools_ZeroTier.asp
 	rm -f $(INSTALLDIR)/www/Tools_NetBird.asp
 	rm -f $(INSTALLDIR)/www/js/magmucot-sync.js
 	rm -f $(INSTALLDIR)/www/js/magmucot-vpn.js

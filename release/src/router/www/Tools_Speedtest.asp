@@ -1,4 +1,4 @@
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+﻿<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head>
 <meta http-equiv="X-UA-Compatible" content="IE=Edge"/>
@@ -13,6 +13,8 @@
 <link rel="stylesheet" type="text/css" href="form_style.css">
 <style type="text/css">
 .mag-page {
+	--mag-radius: var(--wm-radius-sm, 2px);
+	--mag-radius-lg: var(--wm-radius, 4px);
 	--mag-ok: var(--wm-ok, #5CD685);
 	--mag-ok-bg: rgba(92, 214, 133, 0.16);
 	--mag-warn: var(--wm-warning, #FFCC00);
@@ -53,7 +55,7 @@ html[data-webui-variant="light"] .mag-page {
 	border: 1px solid var(--wm-border, #6b8fa3);
 	background: var(--wm-surface-alt, #3F4B4F);
 	color: var(--wm-text, #FFFFFF);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 7px 14px;
 	font-size: 13px;
 	font-weight: 600;
@@ -69,7 +71,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-panel {
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 10px;
+	border-radius: var(--mag-radius-lg);
 	padding: 12px;
 	margin-bottom: 14px;
 }
@@ -80,7 +82,7 @@ html[data-webui-variant="light"] .mag-page {
 }
 .mag-banner {
 	display: none;
-	border-radius: 8px;
+	border-radius: var(--mag-radius-lg);
 	padding: 9px 12px;
 	margin-bottom: 12px;
 	border: 1px solid var(--wm-border, #6b8fa3);
@@ -100,7 +102,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-kpi {
 	background: var(--wm-surface, #4D595D);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 8px;
+	border-radius: var(--mag-radius-lg);
 	padding: 10px 12px;
 }
 .mag-kpi-label {
@@ -130,7 +132,7 @@ html[data-webui-variant="light"] .mag-page {
 	background: var(--wm-surface, #4D595D);
 	color: var(--wm-text, #FFFFFF);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 6px 9px;
 	font-size: 12.5px;
 }
@@ -146,7 +148,7 @@ html[data-webui-variant="light"] .mag-page {
 	border: 1px solid var(--wm-border, #6b8fa3);
 	background: var(--wm-surface, #4D595D);
 	color: var(--wm-text, #FFFFFF);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 6px 14px;
 	font-size: 12.5px;
 	font-weight: 600;
@@ -168,7 +170,7 @@ html[data-webui-variant="light"] .mag-page {
 	width: 100%;
 	height: 8px;
 	background: rgba(127, 127, 127, 0.25);
-	border-radius: 99px;
+	border-radius: var(--mag-radius-lg);
 	overflow: hidden;
 	margin-top: 8px;
 }
@@ -182,7 +184,7 @@ html[data-webui-variant="light"] .mag-page {
 	border-left: 3px solid var(--mag-warn);
 	background: var(--mag-warn-bg);
 	padding: 8px 10px;
-	border-radius: 4px;
+	border-radius: var(--mag-radius);
 	font-size: 12px;
 	margin: 10px 0;
 }
@@ -191,7 +193,7 @@ html[data-webui-variant="light"] .mag-page {
 	padding: 9px;
 	background: var(--wm-surface, #4D595D);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	color: var(--wm-text, #FFFFFF);
 	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 	font-size: 11.5px;
@@ -265,11 +267,6 @@ function isValidUrlOpt(u) {
 	if (!/^https?:\/\//i.test(u)) return false;
 	return !/[\s"'`$;|&\\<>]/.test(u);
 }
-function fmtDec(v) {
-	var n = Number(v);
-	if (!isFinite(n) || n < 0) return '0.00';
-	return n.toFixed(2);
-}
 function fmtOpt(v, suffix) {
 	if (v === null || v === undefined || v === '') return '-';
 	var n = Number(v);
@@ -286,10 +283,7 @@ function fmtTs(ts) {
 	return String(ts);
 }
 
-var LAN_TEST_BYTES = 8388608;
 var spState = {
-	lanAbort: null,
-	lanRunning: false,
 	pollTimer: null,
 	inFlight: false,
 	statusData: null,
@@ -306,26 +300,13 @@ var spState = {
 
 function applyStaticI18n() {
 	document.title = tr('Speedtest', 'Тест скорости') + ' · LibreSpeed CLI';
-	$('#mag_page_title').text(tr('Speedtest: LAN, LibreSpeed and iperf3', 'Тест скорости: LAN, LibreSpeed и iperf3'));
+	$('#mag_page_title').text(tr('Speedtest: LibreSpeed and iperf3', 'Тест скорости: LibreSpeed и iperf3'));
 	$('#mag_intro').text(tr(
-		'Test LAN speed to the router (built-in, no USB required), Internet speed from the router (LibreSpeed CLI), or LAN throughput via iperf3.',
-		'Измеряйте скорость между устройством и роутером (встроенный тест без USB), скорость интернета с роутера (LibreSpeed CLI) или пропускную способность LAN через iperf3.'
+		'Test Internet speed from the router (LibreSpeed CLI) or LAN throughput via iperf3.',
+		'Измеряйте скорость интернета с роутера (LibreSpeed CLI) или пропускную способность LAN через iperf3.'
 	));
-	$('#sp_tab_btn_lan').text(tr('Client ↔ Router (LAN)', 'Клиент ↔ Роутер (LAN)'));
 	$('#sp_tab_btn_wan').text(tr('Router → Internet (LibreSpeed)', 'Роутер → Интернет (LibreSpeed)'));
 	$('#sp_tab_btn_iperf').text(tr('Router ↔ LAN (iperf3)', 'Роутер ↔ LAN (iperf3)'));
-
-	$('#sp_lan_title').text(tr('Built-in LAN Speedtest (Zero USB)', 'Встроенный тест скорости LAN (без USB)'));
-	$('#sp_lan_desc').text(tr(
-		'Measures latency, jitter, download (8 MB), and upload (8 MB pseudo-random payload) directly against this router over HTTP.',
-		'Измеряет задержку, джиттер, загрузку (8 МБ) и отправку (8 МБ псевдослучайных данных) напрямую до роутера.'
-	));
-	$('#sp_lan_ping_l').text(tr('Ping', 'Пинг'));
-	$('#sp_lan_jitter_l').text(tr('Jitter', 'Джиттер'));
-	$('#sp_lan_dl_l').text(tr('Download', 'Загрузка'));
-	$('#sp_lan_ul_l').text(tr('Upload', 'Отправка'));
-	$('#sp_lan_start').text(tr('Start LAN Test', 'Запустить тест LAN'));
-	$('#sp_lan_cancel').text(tr('Cancel', 'Отмена'));
 
 	$('#sp_wan_title').text(tr('Router → Internet (LibreSpeed CLI)', 'Роутер → Интернет (LibreSpeed CLI)'));
 	$('#sp_wan_cpu_note').text(tr(
@@ -379,165 +360,6 @@ function showBanner(type, msg) {
 }
 function hideBanner() {
 	$('#sp_notice').removeClass('is-visible');
-}
-
-function fillRandomBytes(buf) {
-	var x = 0x9e3779b9;
-	for (var i = 0; i < buf.length; i++) {
-		x ^= (x << 13);
-		x ^= (x >>> 17);
-		x ^= (x << 5);
-		buf[i] = x & 0xff;
-	}
-}
-
-function setLanProgress(pct, msg) {
-	$('#sp_lan_bar').css('width', Math.max(0, Math.min(100, pct)) + '%');
-	$('#sp_lan_status').text(msg);
-}
-
-function runLanSpeedtest() {
-	if (spState.lanRunning) return;
-	if (typeof fetch === 'undefined') {
-		showBanner('danger', tr('Browser fetch API is required for the built-in LAN speedtest.', 'Для встроенного теста LAN требуется поддержка fetch API в браузере.'));
-		return;
-	}
-	hideBanner();
-	spState.lanRunning = true;
-	var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-	spState.lanAbort = ctrl;
-	var sig = ctrl ? ctrl.signal : undefined;
-	$('#sp_lan_start').prop('disabled', true);
-	$('#sp_lan_cancel').prop('disabled', false);
-	$('#sp_lan_ping, #sp_lan_jitter, #sp_lan_dl, #sp_lan_ul').text('...');
-
-	var pingSamples = [];
-	var avgPing = 0;
-	var jitter = 0;
-	var dlMbps = 0;
-	var ulMbps = 0;
-
-	var pingChain = Promise.resolve();
-	for (var p = 0; p < 6; p++) {
-		(function (idx) {
-			pingChain = pingChain.then(function () {
-				setLanProgress(5 + idx * 4, tr('Measuring ping ', 'Измерение пинга ') + (idx + 1) + '/6...');
-				var t0 = performance.now();
-				return fetch('/magmucot_speed.cgi?mode=ping&_=' + Date.now() + '_' + idx, {
-					method: 'GET',
-					cache: 'no-store',
-					credentials: 'same-origin',
-					signal: sig
-				}).then(function (r) {
-					if (!r.ok) throw new Error('HTTP ' + r.status);
-					return r.json();
-				}).then(function (ping) {
-					if (!ping || ping.ok !== true || ping.mode !== 'ping')
-						throw new Error(tr('Invalid ping response.', 'Некорректный ответ на пинг.'));
-					var dt = performance.now() - t0;
-					if (isFinite(dt) && dt >= 0) pingSamples.push(dt);
-				});
-			});
-		})(p);
-	}
-
-	pingChain.then(function () {
-		var use = pingSamples.length > 1 ? pingSamples.slice(1) : pingSamples;
-		var sum = 0;
-		for (var i = 0; i < use.length; i++) sum += use[i];
-		avgPing = use.length ? sum / use.length : 0;
-		var jsum = 0;
-		for (var j = 1; j < use.length; j++) jsum += Math.abs(use[j] - use[j - 1]);
-		jitter = use.length > 1 ? jsum / (use.length - 1) : 0;
-		$('#sp_lan_ping').text(avgPing.toFixed(2) + ' ms');
-		$('#sp_lan_jitter').text(jitter.toFixed(2) + ' ms');
-
-		setLanProgress(35, tr('Downloading 8 MB test payload...', 'Загрузка тестовых 8 МБ...'));
-		var dlStart = performance.now();
-		return fetch('/magmucot_speed.cgi?mode=download&size=' + LAN_TEST_BYTES + '&_=' + Date.now(), {
-			method: 'GET',
-			cache: 'no-store',
-			credentials: 'same-origin',
-			signal: sig
-		}).then(function (r) {
-			if (!r.ok) throw new Error('HTTP ' + r.status);
-			return r.arrayBuffer();
-		}).then(function (ab) {
-			if (!ab || ab.byteLength !== LAN_TEST_BYTES)
-				throw new Error(tr('Incomplete download.', 'Тестовые данные загружены не полностью.'));
-			var dlSec = Math.max((performance.now() - dlStart) / 1000, 0.001);
-			dlMbps = (ab.byteLength * 8) / (dlSec * 1e6);
-			$('#sp_lan_dl').text(dlMbps.toFixed(2) + ' Mbps');
-		});
-	}).then(function () {
-		setLanProgress(68, tr('Generating & uploading 8 MB pseudo-random payload...', 'Генерация и отправка 8 МБ данных...'));
-		var payload = new Uint8Array(LAN_TEST_BYTES);
-		fillRandomBytes(payload);
-		var ulStart = performance.now();
-		return fetch('/magmucot_speed.cgi?mode=upload&_=' + Date.now(), {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/octet-stream' },
-			body: payload,
-			cache: 'no-store',
-			credentials: 'same-origin',
-			signal: sig
-		}).then(function (r) {
-			if (!r.ok) throw new Error('HTTP ' + r.status);
-			return r.json();
-		}).then(function (res) {
-			var ulClientMs = Math.max(performance.now() - ulStart, 1);
-			if (!res || res.ok !== true || res.mode !== 'upload' || res.bytes !== LAN_TEST_BYTES)
-				throw new Error(tr('Incomplete upload.', 'Тестовые данные отправлены не полностью.'));
-			var useMs = (res && Number(res.ms) > 10 && Number(res.ms) < ulClientMs * 2) ? Number(res.ms) : ulClientMs;
-			ulMbps = (LAN_TEST_BYTES * 8) / ((useMs / 1000) * 1e6);
-			$('#sp_lan_ul').text(ulMbps.toFixed(2) + ' Mbps');
-		});
-	}).then(function () {
-		$('#sp_lan_cancel').prop('disabled', true);
-		setLanProgress(95, tr('Saving result...', 'Сохранение результата...'));
-		return new Promise(function (resolve) {
-			$.ajax({
-				url: '/magmucot_api.cgi',
-				method: 'POST',
-				dataType: 'json',
-				data: {
-					action: 'speed_record_lan',
-					dl: fmtDec(dlMbps),
-					ul: fmtDec(ulMbps),
-					ping: fmtDec(avgPing),
-					jitter: fmtDec(jitter)
-				},
-				timeout: 15000
-			}).done(function (d) {
-				// record-lan returns the history entry, not an {ok:true} envelope.
-				resolve(!!d && d.ok !== false && d.mode === 'lan');
-			}).fail(function () { resolve(false); });
-		});
-	}).then(function (saved) {
-		if (!saved) {
-			setLanProgress(100, tr('LAN speed measured but not saved.', 'Скорость LAN измерена, но результат не сохранён.'));
-			return;
-		}
-		setLanProgress(100, tr('LAN speedtest completed and recorded.', 'Тест скорости LAN завершён и сохранён.'));
-		fetchStatus();
-	}).catch(function (err) {
-		if (err && err.name === 'AbortError') {
-			setLanProgress(0, tr('LAN speedtest cancelled.', 'Тест скорости LAN отменён.'));
-		} else {
-			setLanProgress(0, tr('LAN speedtest failed: ', 'Ошибка теста LAN: ') + String(err && err.message ? err.message : err));
-		}
-	}).then(function () {
-		spState.lanRunning = false;
-		spState.lanAbort = null;
-		$('#sp_lan_start').prop('disabled', false);
-		$('#sp_lan_cancel').prop('disabled', true);
-	});
-}
-
-function cancelLanSpeedtest() {
-	if (spState.lanAbort) {
-		try { spState.lanAbort.abort(); } catch (e) {}
-	}
 }
 
 function loadServers() {
@@ -844,7 +666,6 @@ function cleanup() {
 	spState.destroyed = true;
 	clearTimeout(spState.jobTimer);
 	if (spState.pollTimer) { clearTimeout(spState.pollTimer); spState.pollTimer = null; }
-	cancelLanSpeedtest();
 }
 
 function onVisibilityChange() {
@@ -871,8 +692,6 @@ function initial() {
 	applyStaticI18n();
 	$('.mag-tab[data-tab]').on('click', function () { selectSpeedTab(this.getAttribute('data-tab')); });
 	if (window.location.hash === '#librespeed') selectSpeedTab('wan');
-	$('#sp_lan_start').on('click', runLanSpeedtest);
-	$('#sp_lan_cancel').on('click', cancelLanSpeedtest);
 	$('#sp_load_servers').on('click', loadServers);
 	$('#sp_wan_start').on('click', startInternetTest);
 	$('#sp_wan_cancel').on('click', function () { postSpeedAction({ action: 'speed_cancel' }, tr('Cancellation requested.', 'Запрошена отмена.')); });
@@ -926,31 +745,11 @@ function initial() {
                       <div id="sp_notice" class="mag-banner"></div>
 
                       <div class="mag-tabs">
-                        <button type="button" class="mag-tab is-active" data-tab="lan" id="sp_tab_btn_lan">Client ↔ Router (LAN)</button>
-                        <button type="button" class="mag-tab" data-tab="wan" id="sp_tab_btn_wan">Router → Internet</button>
+                        <button type="button" class="mag-tab is-active" data-tab="wan" id="sp_tab_btn_wan">Router → Internet</button>
                         <button type="button" class="mag-tab" data-tab="iperf" id="sp_tab_btn_iperf">Router ↔ LAN (iperf3)</button>
                       </div>
 
-                      <div id="sp_pane_lan" class="mag-tab-pane is-active">
-                        <div class="mag-panel">
-                          <h3 id="sp_lan_title">Built-in LAN Speedtest</h3>
-                          <p class="mag-muted" id="sp_lan_desc" style="margin:0 0 8px;"></p>
-                          <div class="mag-kpi-grid">
-                            <div class="mag-kpi"><div class="mag-kpi-label" id="sp_lan_ping_l">Ping</div><div class="mag-kpi-val" id="sp_lan_ping">-</div></div>
-                            <div class="mag-kpi"><div class="mag-kpi-label" id="sp_lan_jitter_l">Jitter</div><div class="mag-kpi-val" id="sp_lan_jitter">-</div></div>
-                            <div class="mag-kpi"><div class="mag-kpi-label" id="sp_lan_dl_l">Download</div><div class="mag-kpi-val" id="sp_lan_dl">-</div></div>
-                            <div class="mag-kpi"><div class="mag-kpi-label" id="sp_lan_ul_l">Upload</div><div class="mag-kpi-val" id="sp_lan_ul">-</div></div>
-                          </div>
-                          <div class="mag-progress-wrap"><div id="sp_lan_bar" class="mag-progress-bar"></div></div>
-                          <div id="sp_lan_status" class="mag-muted" style="margin-top:6px;"></div>
-                          <div class="mag-actions">
-                            <button type="button" class="mag-btn mag-btn-primary" id="sp_lan_start">Start LAN Test</button>
-                            <button type="button" class="mag-btn mag-btn-danger" id="sp_lan_cancel" disabled="disabled">Cancel</button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div id="sp_pane_wan" class="mag-tab-pane">
+                      <div id="sp_pane_wan" class="mag-tab-pane is-active">
                         <div class="mag-panel">
                           <h3 id="sp_wan_title">Router → Internet (LibreSpeed CLI)</h3>
                           <div id="sp_wan_missing" class="mag-banner"></div>

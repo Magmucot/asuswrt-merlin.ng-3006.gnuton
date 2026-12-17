@@ -1,4 +1,4 @@
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+﻿<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head>
 <meta http-equiv="X-UA-Compatible" content="IE=Edge"/>
@@ -13,6 +13,8 @@
 <link rel="stylesheet" type="text/css" href="form_style.css">
 <style type="text/css">
 .mag-page {
+	--mag-radius: var(--wm-radius-sm, 2px);
+	--mag-radius-lg: var(--wm-radius, 4px);
 	--mag-ok: var(--wm-ok, #5CD685);
 	--mag-ok-bg: rgba(92, 214, 133, 0.16);
 	--mag-warn: var(--wm-warning, #FFCC00);
@@ -63,7 +65,7 @@ html[data-webui-variant="light"] .mag-page {
 	background: var(--wm-surface-alt, #3F4B4F);
 	color: var(--wm-text, #FFFFFF);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 6px 10px;
 	font-size: 13px;
 }
@@ -76,7 +78,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-res-card {
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 8px;
+	border-radius: var(--mag-radius-lg);
 	padding: 8px 10px;
 }
 .mag-res-label {
@@ -98,7 +100,7 @@ html[data-webui-variant="light"] .mag-page {
 	margin-top: 2px;
 }
 .mag-banner {
-	border-radius: 8px;
+	border-radius: var(--mag-radius-lg);
 	padding: 10px 12px;
 	margin-bottom: 12px;
 	border: 1px solid var(--wm-border, #6b8fa3);
@@ -126,7 +128,7 @@ html[data-webui-variant="light"] .mag-page {
 	width: 100%;
 	height: 8px;
 	background: rgba(127, 127, 127, 0.25);
-	border-radius: 99px;
+	border-radius: var(--mag-radius-lg);
 	overflow: hidden;
 	margin-top: 6px;
 }
@@ -154,7 +156,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-pkg-card {
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 10px;
+	border-radius: var(--mag-radius-lg);
 	padding: 12px;
 	display: flex;
 	flex-direction: column;
@@ -180,7 +182,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-badge {
 	display: inline-block;
 	padding: 2px 8px;
-	border-radius: 999px;
+	border-radius: var(--mag-radius-lg);
 	font-size: 11px;
 	font-weight: 600;
 	white-space: nowrap;
@@ -213,7 +215,7 @@ html[data-webui-variant="light"] .mag-page {
 	font-size: 11px;
 	background: rgba(127, 127, 127, 0.18);
 	padding: 1px 5px;
-	border-radius: 4px;
+	border-radius: var(--mag-radius);
 	color: var(--wm-text, #FFFFFF);
 	word-break: break-all;
 }
@@ -221,7 +223,7 @@ html[data-webui-variant="light"] .mag-page {
 	border-left: 3px solid var(--mag-info);
 	background: var(--mag-info-bg);
 	padding: 7px 10px;
-	border-radius: 4px;
+	border-radius: var(--mag-radius);
 	font-size: 12px;
 }
 .mag-err-text {
@@ -229,7 +231,7 @@ html[data-webui-variant="light"] .mag-page {
 	background: var(--mag-danger-bg);
 	color: var(--mag-danger);
 	padding: 6px 9px;
-	border-radius: 4px;
+	border-radius: var(--mag-radius);
 	font-size: 12px;
 	word-break: break-word;
 }
@@ -247,7 +249,7 @@ html[data-webui-variant="light"] .mag-page {
 	border: 1px solid var(--wm-border, #6b8fa3);
 	background: var(--wm-surface, #4D595D);
 	color: var(--wm-text, #FFFFFF);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 5px 10px;
 	font-size: 12px;
 	font-weight: 600;
@@ -274,7 +276,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-btn-link {
 	display: inline-block;
 	padding: 5px 10px;
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	font-size: 12px;
 	font-weight: 600;
 	border: 1px solid var(--mag-info);
@@ -294,7 +296,7 @@ html[data-webui-variant="light"] .mag-page {
 .mag-panel {
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 10px;
+	border-radius: var(--mag-radius-lg);
 	padding: 12px;
 	margin-top: 12px;
 }
@@ -315,7 +317,7 @@ html[data-webui-variant="light"] .mag-page {
 	background: var(--wm-surface, #4D595D);
 	color: var(--wm-text, #FFFFFF);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 6px 8px;
 	font-size: 12.5px;
 	max-width: 100%;
@@ -338,7 +340,7 @@ html[data-webui-variant="light"] .mag-page {
 	background: var(--wm-surface, #4D595D);
 	color: var(--wm-text, #FFFFFF);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 10px;
+	border-radius: var(--mag-radius-lg);
 	display: flex;
 	flex-direction: column;
 	overflow: hidden;
@@ -362,7 +364,7 @@ html[data-webui-variant="light"] .mag-page {
 	padding: 10px;
 	background: var(--wm-surface-alt, #3F4B4F);
 	border: 1px solid var(--wm-border, #6b8fa3);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	color: var(--wm-text, #FFFFFF);
 	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 	font-size: 11.5px;
@@ -407,7 +409,7 @@ var SERVICE_PAGES = {
 	'vnstat': { page: 'Tools_TrafficStats.asp', section: '#vnstat' },
 	'syncthing': { page: 'Tools_Syncthing.asp', usb: true },
 	'rclone': { page: 'Tools_Rclone.asp', usb: true },
-	'tailscale': { page: 'Tools_Tailscale.asp', usb: true },
+	'zerotier': { page: 'Tools_ZeroTier.asp', usb: true },
 	'netbird': { page: 'Tools_NetBird.asp', usb: true },
 	'usb-webdav': { page: 'Tools_USBWebDAV.asp', usb: true },
 	'threat-guard': { page: 'Tools_ThreatGuard.asp' },
@@ -527,7 +529,7 @@ function renderRamWarning(d) {
 	var sys = d.system || d;
 	var memAvail = Number(sys.mem_avail_kb);
 	var lowRam = (sys.mem_avail_kb !== undefined && sys.mem_avail_kb !== null && isFinite(memAvail) && memAvail < 153600);
-	var heavyIds = { adguardhome: true, syncthing: true, tailscale: true, netbird: true };
+	var heavyIds = { adguardhome: true, syncthing: true, netbird: true };
 	var heavyInstalled = [];
 	var heavyRunning = [];
 	if (d && Array.isArray(d.packages)) {
@@ -1205,7 +1207,7 @@ function initial() {
     <div class="mag-modal-head">
       <strong id="sc_log_title">Logs</strong>
       <div style="display:flex;gap:6px;align-items:center;">
-        <select id="sc_log_lines" style="background:var(--wm-surface-alt,#3F4B4F);color:var(--wm-text,#fff);border:1px solid var(--wm-border,#6b8fa3);border-radius:6px;padding:4px 6px;">
+        <select id="sc_log_lines" style="background:var(--wm-surface-alt,#3F4B4F);color:var(--wm-text,#fff);border:1px solid var(--wm-border,#6b8fa3);border-radius:var(--mag-radius);padding:4px 6px;">
           <option value="50">50</option>
           <option value="100" selected="selected">100</option>
           <option value="200">200</option>

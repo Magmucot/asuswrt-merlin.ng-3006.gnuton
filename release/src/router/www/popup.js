@@ -40,8 +40,32 @@ function LoadingTime(seconds, flag) {
     }
 }
 
+var loadingBarEnd = 0;
+var loadingBarTotalMs = 0;
+
 function LoadingProgress(seconds) {
     document.getElementById("LoadingBar").style.visibility = "visible";
+
+    if (loadingBarTotalMs > 0 && loadingBarEnd > 0) {
+        var left = loadingBarEnd - Date.now();
+        if (left > 0) {
+            var pct = Math.min(99, Math.max(0, Math.round(100 - (left / loadingBarTotalMs) * 100)));
+            y = pct;
+            document.getElementById("proceeding_img").style.width = pct + "%";
+            document.getElementById("proceeding_img_text").innerHTML = pct + "%";
+
+            if (document.getElementById("loading_block1")) {
+                document.getElementById("proceeding_img_text").style.width = document.getElementById("loading_block1").clientWidth;
+                document.getElementById("proceeding_img_text").style.marginLeft = "175px";
+            }
+            setTimeout("LoadingProgress(" + Math.ceil(left / 1000) + ");", Math.min(1000, left));
+            return;
+        }
+        seconds = 0;
+        loadingBarEnd = 0;
+        loadingBarTotalMs = 0;
+        document.getElementById("proceeding_img").style.width = "100%";
+    }
 
     y = y + progress;
     if (typeof (seconds) == "number" && seconds >= 0) {
@@ -1433,6 +1457,8 @@ function showLoadingBar(seconds) {
     loadingSeconds = seconds;
     progress = 100 / loadingSeconds;
     y = 0;
+    loadingBarTotalMs = (typeof seconds === "number" && seconds > 0) ? seconds * 1000 : 0;
+    loadingBarEnd = loadingBarTotalMs > 0 ? (Date.now() + loadingBarTotalMs) : 0;
     LoadingProgress(seconds);
 }
 
@@ -1461,8 +1487,8 @@ function dr_advise() {
     winW_H();
 
     document.getElementById("dr_sweet_advise").style.position = "fixed";
-    document.getElementById("dr_sweet_advise").style.top = "25%";
-    document.getElementById("dr_sweet_advise").style.left = "15%";
+    document.getElementById("dr_sweet_advise").style.top = "50%";
+    document.getElementById("dr_sweet_advise").style.left = "50%";
     document.getElementById("dr_sweet_advise").style.transform = "translate(-50%, -50%)";
     document.getElementById("dr_sweet_advise").style.zIndex = "9999";
     document.getElementById("hiddenMask").style.position = "fixed";
@@ -1478,8 +1504,12 @@ function dr_advise() {
 }
 
 function cancel_dr_advise() {
-    parent.document.getElementById("hiddenMask").style.visibility = "hidden";
+    // In the settings shell the mask lives in this document, not in parent;
+    // dereferencing a missing element would abort the caller (UpdateError.asp)
+    // before it shows the failure dialog.
+    var mask = parent.document.getElementById("hiddenMask");
+    if(mask) mask.style.visibility = "hidden";
     htmlbodyforIE = parent.document.getElementsByTagName("html");  //this both for IE&FF, use "html" but not "body" because <!DOCTYPE html PUBLIC.......>
-    htmlbodyforIE[0].style.overflow = "scroll";	  //hidden the Y-scrollbar for preventing from user scroll it.
+    if(htmlbodyforIE[0]) htmlbodyforIE[0].style.overflow = "scroll";	  //hidden the Y-scrollbar for preventing from user scroll it.
     window.scrollTo(0, 0);	//x-axis , y-axis
 }

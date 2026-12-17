@@ -2322,9 +2322,11 @@
                                                     </td>
                                                 </tr>
                                                 <tr id="qos_hwaccel_warn_tr" style="display:none">
-                                                    <td colspan="3" style="padding:8px 12px; color:var(--wm-warning, #FFCC00); border:1px solid var(--wm-warning, #FFCC00); font-size:12px;">
-                                                        <span id="qos_hwaccel_warn_txt" data-ru="Этот режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner). Проверить состояние:">This QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner). Check status:</span>
-                                                        <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;" data-ru="Локальная сеть → Управление коммутатором">LAN → Switch Control</a>.
+                                                    <td colspan="3" style="padding:6px 10px;">
+                                                        <div style="padding:6px 10px; border-left:3px solid var(--wm-warning, #FFCC00); background:rgba(255, 204, 0, 0.08); color:var(--wm-warning, #FFCC00); font-size:12px; line-height:1.45;">
+                                                            <span id="qos_hwaccel_warn_txt" data-ru="Этот режим QoS автоматически отключит Flow Cache и аппаратное ускорение (Archer/Runner). Проверить состояние:">This QoS mode automatically disables Flow Cache and hardware acceleration (Archer/Runner). Check status:</span>
+                                                            <a href="Advanced_SwitchCtrl_Content.asp" style="text-decoration:underline;color:inherit;" data-ru="Локальная сеть → Управление коммутатором">LAN → Switch Control</a>.
+                                                        </div>
                                                     </td>
                                                 </tr>
                                                 <tr id="cake_adv_tr" style="display:none">

@@ -243,7 +243,7 @@ vpn_ifaces_json() {
 	NR > 2 {
 		dev = $1
 		sub(/:.*/, "", dev)
-		if (dev ~ /^(tun|wgc|wgs|awg)[0-9]*$/) {
+		if (dev ~ /^(tun|wgc|wgs|awg)[0-9]*$/ || dev ~ /^zt[a-z0-9]+$/ || dev ~ /^wt[0-9]+$/) {
 			if (n > 0) printf ","
 			printf "\"%s\"", dev
 			n++
@@ -308,6 +308,8 @@ interfaces_json() {
 		else if (dev ~ /^tun/) role = "openvpn"
 		else if (dev ~ /^wg[cs]/) role = "wireguard"
 		else if (dev ~ /^awg/) role = "amneziawg"
+		else if (dev ~ /^zt/) role = "zerotier"
+		else if (dev ~ /^wt[0-9]/) role = "netbird"
 		if (role == "") next
 		if (n > 0) printf ","
 		printf "{\"name\":\"%s\",\"role\":\"%s\",\"rx_bytes\":%.0f,\"rx_packets\":%.0f,\"rx_errs\":%.0f,\"rx_drop\":%.0f,\"tx_bytes\":%.0f,\"tx_packets\":%.0f,\"tx_errs\":%.0f,\"tx_drop\":%.0f}", \
@@ -381,6 +383,8 @@ cmd_export() {
 				else if (dev ~ /^tun/) role = "openvpn"
 				else if (dev ~ /^wg[cs]/) role = "wireguard"
 				else if (dev ~ /^awg/) role = "amneziawg"
+		else if (dev ~ /^zt/) role = "zerotier"
+		else if (dev ~ /^wt[0-9]/) role = "netbird"
 				if (role == "") next
 				printf "%s,live,%s,%s,%.0f,%.0f,%.0f,%.0f\n", ts, dev, role, f[1] + 0, f[9] + 0, f[2] + 0, f[10] + 0
 			}' /proc/net/dev

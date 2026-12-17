@@ -774,15 +774,6 @@ EOF
 	history_append "iperf-client" "$c_target:$c_port" "$p_dl" "$p_ul" "0" "0" "$p_bytes"
 }
 
-cmd_record_lan() {
-	[ "$#" -eq 4 ] || fail "usage: record-lan <dl_mbps> <ul_mbps> <ping_ms> <jitter_ms>"
-	for val in "$1" "$2" "$3" "$4"; do
-		is_num "$val" || fail "invalid numeric value"
-		awk -v v="$val" 'BEGIN { exit !(v + 0 <= 1000000) }' || fail "value out of range"
-	done
-	history_append "lan" "client-router" "$1" "$2" "$3" "$4" "0"
-}
-
 cmd_status_json() {
 	t_run=false
 	t_mode=""
@@ -848,10 +839,6 @@ case "$action" in
 		shift
 		cmd_iperf_client "$@"
 		;;
-	record-lan)
-		shift
-		cmd_record_lan "$@"
-		;;
 	status-json) cmd_status_json ;;
-	*) fail "usage: servers | run-internet [server_id] [custom_url] [duration_sec] [max_mb] | cancel | iperf-start [port] [timeout_sec] | iperf-stop | iperf-client <lan_ip> [port] [duration_sec] | record-lan <dl> <ul> <ping> <jitter> | status-json" ;;
+	*) fail "usage: servers | run-internet [server_id] [custom_url] [duration_sec] [max_mb] | cancel | iperf-start [port] [timeout_sec] | iperf-stop | iperf-client <lan_ip> [port] [duration_sec] | status-json" ;;
 esac

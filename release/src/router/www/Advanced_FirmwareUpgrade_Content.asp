@@ -389,7 +389,8 @@ function initial(){
 	//   showLoadingBar(s)  -> tell the overlay to start its determinate burn/flash
 	//                         countdown (the real flash phase begins here).
 	//   detect_httpd()     -> no-op: it would redirect to "/", but the device is
-	//                         rebooting so that lands on "can't reach this site".
+	//                         rebooting so that lands on "can't reach this site";
+	//                         the shell overlay polls httpd itself.
 	// Standalone keeps the originals.
 	if(window.parent !== window && typeof window.parent.showSettingsUpgradeOverlay === "function"){
 		if(typeof dr_advise === "function") dr_advise = function(){};
@@ -1209,9 +1210,12 @@ function submitForm(){
 	var status = onSubmitCtrlOnly(document.form.upload, 'Upload1');
 httpApi.log("FirmwareUpgrade", `upload ${document.form.file.value} and got status: ${status}`);
 
-	// Manual upload has no download/flash polling to mirror, so run the overlay's
-	// own burn countdown (BURN mode) after the real POST.
-	if(status) openShellUpgradeOverlay(shellUpgradeSecs());
+	// Upload phase: MIRROR mode. The response pages in hidden_frame drive the
+	// overlay from the real state: Updating.asp starts the flash countdown via
+	// the showLoadingBar hook; UpdateError.asp cancels the mask and shows the
+	// failure dialog. Starting the countdown here would claim a flash that a
+	// rejected upload never does.
+	if(status) openShellUpgradeOverlay();
 
 	if(amesh_support && status && ((isSwMode("RT") || isSwMode("WISP")) || isSwMode("ap")) && ameshRouter_support) {
 		if(interval_update_AiMesh_fw_status) {

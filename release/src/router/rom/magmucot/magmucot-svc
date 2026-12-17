@@ -70,9 +70,9 @@ JOBS_DIR="$RUN_DIR/jobs"
 STATE_DIR="$RUN_DIR/state"
 UPDATING_DIR="$RUN_DIR/updating"
 
-PKG_ALLOWLIST="adguardhome amneziawg librespeed vnstat syncthing rclone tailscale netbird usb-webdav threat-guard notify-hub"
-USB_START_ORDER="adguardhome usb-webdav syncthing vnstat tailscale netbird amneziawg"
-USB_STOP_ORDER="amneziawg netbird tailscale vnstat syncthing usb-webdav adguardhome"
+PKG_ALLOWLIST="adguardhome amneziawg librespeed vnstat syncthing rclone zerotier netbird usb-webdav threat-guard notify-hub"
+USB_START_ORDER="adguardhome usb-webdav syncthing vnstat zerotier netbird amneziawg"
+USB_STOP_ORDER="amneziawg netbird zerotier vnstat syncthing usb-webdav adguardhome"
 
 json_encode() {
 	# Read raw arguments, not -v assignments (which unescape backslashes).
@@ -164,7 +164,7 @@ fail() {
 
 valid_pkg_id() {
 	case "${1:-}" in
-		adguardhome|amneziawg|librespeed|vnstat|syncthing|rclone|tailscale|netbird|usb-webdav|threat-guard|notify-hub)
+		adguardhome|amneziawg|librespeed|vnstat|syncthing|rclone|zerotier|netbird|usb-webdav|threat-guard|notify-hub)
 			return 0 ;;
 		*)
 			return 1 ;;
@@ -626,7 +626,7 @@ EOF
 	if [ -z "$PKG_ENTWARE" ]; then
 		case "$PKG_ID" in
 			vnstat) PKG_ENTWARE=vnstat2 ;;
-			tailscale) PKG_ENTWARE=tailscale ;;
+			zerotier) PKG_ENTWARE=zerotier ;;
 			amneziawg) PKG_ENTWARE=amneziawg ;;
 		esac
 	fi
@@ -676,7 +676,7 @@ pkg_cfg_target() {
 		usb-webdav) printf '%s\n' "${MAGMUCOT_WEBDAV_CFG:-/jffs/configs/usb-webdav}" ;;
 		amneziawg) dirname "$AWG_ADDON" ;;
 		vnstat) printf '%s/etc/vnstat.conf\n' "$OPT_DIR" ;;
-		tailscale) printf '%s/var/lib/tailscale\n' "$OPT_DIR" ;;
+		zerotier) printf '%s/var/lib/zerotier-one\n' "$OPT_DIR" ;;
 	esac
 }
 
@@ -860,8 +860,8 @@ pkg_running_pid() {
 		vnstat)
 			find_proc_pid vnstatd || return 1
 			;;
-		tailscale)
-			find_proc_pid tailscaled || return 1
+		zerotier)
+			find_pid_file "$RUN_DIR/zerotier.pid" || find_proc_pid zerotier-one || return 1
 			;;
 		amneziawg)
 			find_proc_pid amneziawg-go || return 1
@@ -1255,11 +1255,11 @@ service_action_dispatch() (
 			_init=$(find_init_script vnstat) || fail "vnstat init script not found"
 			"$_init" "$_act"
 			;;
-		tailscale)
-			if _init=$(find_init_script tailscale 2>/dev/null); then
+		zerotier)
+			if _init=$(find_init_script zerotier 2>/dev/null); then
 				"$_init" "$_act"
 			else
-				fail "tailscale init script not found"
+				zerotier_direct "$_act"
 			fi
 			;;
 		netbird)
@@ -1345,6 +1345,51 @@ netbird_direct() {
 		restart)
 			netbird_direct stop "$_usb"
 			netbird_direct start "$_usb"
+			;;
+	esac
+}
+
+zerotier_direct() {
+	_act="$1"
+	_pf="$RUN_DIR/zerotier.pid"
+	_lf="$RUN_DIR/zerotier.log"
+	case "$_act" in
+		stop)
+			_p=$(find_pid_file "$_pf" 2>/dev/null || find_proc_pid zerotier-one 2>/dev/null || true)
+			if [ -n "$_p" ]; then
+				kill -TERM "$_p" 2>/dev/null || true
+				_n=0
+				while [ "$_n" -lt 10 ]; do
+					pid_alive "$_p" || break
+					sleep 1
+					_n=$((_n + 1))
+				done
+				if pid_alive "$_p"; then kill -KILL "$_p" 2>/dev/null || true; fi
+			fi
+			: > "$_pf"
+			;;
+		start)
+			entware_is_ready || fail "Entware is not ready"
+			_bin="$OPT_DIR/bin/zerotier-one"
+			if [ ! -x "$_bin" ]; then
+				_bin=$(command -v zerotier-one 2>/dev/null || true)
+			fi
+			[ -x "$_bin" ] || fail "zerotier-one binary not installed"
+			if find_pid_file "$_pf" >/dev/null 2>&1 || find_proc_pid zerotier-one >/dev/null 2>&1; then
+				return 0
+			fi
+			modprobe tun 2>/dev/null || true
+			mkdir -p "$OPT_DIR/var/lib/zerotier-one"
+			env -i PATH="$PATH" \
+				"$_bin" "$OPT_DIR/var/lib/zerotier-one" \
+				9>&- </dev/null >>"$_lf" 2>&1 &
+			echo "$!" > "$_pf"
+			sleep 1
+			find_pid_file "$_pf" >/dev/null 2>&1 || fail "zerotier-one failed to start; check $_lf"
+			;;
+		restart)
+			zerotier_direct stop
+			zerotier_direct start
 			;;
 	esac
 }

@@ -29409,7 +29409,6 @@ struct mime_handler mime_handlers[] =
 #endif
 #ifdef RTBE58U
 	{ "magmucot_api.cgi*", "application/json", no_cache, do_magmucot_api_post, do_magmucot_api_cgi, do_auth },
-	{ "magmucot_speed.cgi*", "application/octet-stream", no_cache, do_magmucot_speed_post, do_magmucot_speed_cgi, do_auth },
 	{ "magmucot_upload.cgi*", "application/json", no_cache, do_magmucot_upload_post, do_magmucot_upload_cgi, do_auth },
 #endif
 #if defined(RTCONFIG_DNSQUERY_INTERCEPT)

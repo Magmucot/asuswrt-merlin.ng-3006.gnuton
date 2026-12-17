@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head>
 <meta http-equiv="X-UA-Compatible" content="IE=Edge">
@@ -11,13 +11,13 @@
 <link rel="stylesheet" type="text/css" href="index_style.css">
 <link rel="stylesheet" type="text/css" href="form_style.css">
 <style type="text/css">
-#vpn-page { color:var(--wm-text,#fff); padding:0 8px 14px; font-size:13px; line-height:1.55; }
-#vpn-page section { background:var(--wm-surface-alt,#3f4b4f); border:1px solid var(--wm-border,#6b8fa3); border-radius:8px; padding:14px; margin-bottom:12px; }
+#vpn-page { --mag-radius:var(--wm-radius-sm,2px); --mag-radius-lg:var(--wm-radius,4px); color:var(--wm-text,#fff); padding:0 8px 14px; font-size:13px; line-height:1.55; }
+#vpn-page section { background:var(--wm-surface-alt,#3f4b4f); border:1px solid var(--wm-border,#6b8fa3); border-radius:var(--mag-radius-lg); padding:14px; margin-bottom:12px; }
 #vpn-page h3 { margin:0 0 8px; font-size:15px; }
 #vpn-page dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; }
 #vpn-page dt { color:var(--wm-text-muted,#ddd); }
 #vpn-page dd { margin:0; font-weight:bold; overflow-wrap:anywhere; }
-#vpn-page button { padding:7px 12px; margin:4px 5px 4px 0; cursor:pointer; font:inherit; border-radius:5px; background:var(--wm-surface,#4d595d); color:inherit; border:1px solid var(--wm-border,#9ab3bf); }
+#vpn-page button { padding:7px 12px; margin:4px 5px 4px 0; cursor:pointer; font:inherit; border-radius:var(--mag-radius); background:var(--wm-surface,#4d595d); color:inherit; border:1px solid var(--wm-border,#9ab3bf); }
 #vpn-page button:disabled { opacity:.55; cursor:default; }
 #vpn-page a { color:var(--wm-accent,#9edfff); text-decoration:underline; }
 #vpn-page .vpn-warning { color:var(--wm-warning,#ffdc70); }

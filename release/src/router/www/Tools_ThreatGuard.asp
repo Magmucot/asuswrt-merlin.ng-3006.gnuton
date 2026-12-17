@@ -1,4 +1,4 @@
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+﻿<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html xmlns="http://www.w3.org/1999/xhtml">
 <html xmlns:v>
 <head>
@@ -20,6 +20,8 @@
 <script type="text/javascript" src="/js/httpApi.js"></script>
 <style>
 .mg-wrap {
+	--mag-radius: var(--wm-radius-sm, 2px);
+	--mag-radius-lg: var(--wm-radius, 4px);
 	--mg-surface: var(--wm-surface, #4D595D);
 	--mg-surface-alt: var(--wm-surface-alt, #3F4B4F);
 	--mg-text: var(--wm-text, #FFFFFF);
@@ -43,7 +45,7 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-card {
 	background: var(--mg-surface);
 	border: 1px solid var(--mg-border);
-	border-radius: 8px;
+	border-radius: var(--mag-radius-lg);
 	padding: 14px;
 	margin-bottom: 12px;
 }
@@ -61,7 +63,7 @@ html[data-webui-variant="light"] .mg-wrap {
 	border: 1px solid var(--mg-warn);
 	border-left: 4px solid var(--mg-warn);
 	background: var(--mg-surface-alt);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 10px 12px;
 	margin-bottom: 12px;
 }
@@ -79,7 +81,7 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-stat {
 	background: var(--mg-surface-alt);
 	border: 1px solid var(--mg-border);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 8px 10px;
 }
 .mg-stat-label { font-size: 11px; color: var(--mg-muted); margin-bottom: 4px; }
@@ -87,7 +89,7 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-badge {
 	display: inline-block;
 	padding: 2px 8px;
-	border-radius: 999px;
+	border-radius: var(--mag-radius-lg);
 	font-size: 11px;
 	font-weight: 700;
 	border: 1px solid currentColor;
@@ -110,7 +112,7 @@ html[data-webui-variant="light"] .mg-wrap {
 	width: 100%;
 	padding: 6px 8px;
 	border: 1px solid var(--mg-border);
-	border-radius: 4px;
+	border-radius: var(--mag-radius);
 	background: var(--mg-surface-alt);
 	color: var(--mg-text);
 	font-size: 13px;
@@ -135,7 +137,7 @@ html[data-webui-variant="light"] .mg-wrap {
 	padding: 8px 10px;
 	background: var(--mg-surface-alt);
 	border: 1px solid var(--mg-border);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	margin-bottom: 8px;
 }
 .mg-feed-item input[type="checkbox"] { margin-top: 3px; }
@@ -151,7 +153,7 @@ html[data-webui-variant="light"] .mg-wrap {
 }
 .mg-btn {
 	padding: 6px 12px;
-	border-radius: 5px;
+	border-radius: var(--mag-radius);
 	border: 1px solid var(--mg-border);
 	background: var(--mg-surface-alt);
 	color: var(--mg-text);
@@ -174,7 +176,7 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-details {
 	background: var(--mg-surface);
 	border: 1px solid var(--mg-border);
-	border-radius: 8px;
+	border-radius: var(--mag-radius-lg);
 	margin-bottom: 12px;
 	overflow: hidden;
 }
@@ -190,7 +192,7 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-log {
 	background: var(--mg-surface-alt);
 	border: 1px solid var(--mg-border);
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	padding: 10px;
 	margin: 0;
 	max-height: 240px;
@@ -202,7 +204,7 @@ html[data-webui-variant="light"] .mg-wrap {
 .mg-msg {
 	display: none;
 	padding: 8px 12px;
-	border-radius: 6px;
+	border-radius: var(--mag-radius);
 	margin-bottom: 10px;
 	border: 1px solid var(--mg-border);
 	background: var(--mg-surface-alt);
